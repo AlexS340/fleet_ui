@@ -99,8 +99,6 @@ def create_app(ctx: AppContext, identity_adapter: IdentityAdapter | None = None)
 
     @ui.page("/settings")
     def settings():
-        if not ctx.access.admin:
-            return PlainTextResponse("Требуются права администратора", status_code=403)
         settings_page(ctx)
 
     @ui.page("/admin")

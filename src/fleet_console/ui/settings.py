@@ -13,6 +13,38 @@ def settings_page(ctx: AppContext) -> None:
     s = ctx.settings
     with ui.column().classes("w-full max-w-3xl mx-auto p-4 gap-2"):
         ui.label("Настройки").classes("text-xl")
+        ui.label("Личный ключ OpenRouter").classes("text-lg")
+        keys = ctx.benches.openrouter_keys
+        token = ui.input("Новый API-ключ", password=True).props("autocomplete=new-password").classes("w-full")
+
+        def refresh_key() -> None:
+            present = bool(keys.get(ctx.access.id))
+            key_status.set_text("Ключ сохранён" if present else "Ключ ещё не задан")
+            remove_key.set_visibility(present)
+
+        def save_key() -> None:
+            try:
+                keys.save(ctx.access.id, token.value or "")
+            except ValueError as exc:
+                ui.notify(str(exc), type="negative")
+                return
+            token.set_value("")
+            refresh_key()
+
+        def delete_key() -> None:
+            keys.remove(ctx.access.id)
+            token.set_value("")
+            refresh_key()
+
+        with ui.row().classes("items-center"):
+            ui.button("Сохранить ключ", on_click=save_key).props("unelevated no-caps")
+            remove_key = ui.button("Удалить ключ", on_click=delete_key).props("flat no-caps")
+            key_status = ui.label().classes("text-sm")
+        refresh_key()
+        if not ctx.access.admin:
+            return
+        ui.separator()
+        ui.label("Настройки сервиса").classes("text-lg")
         remote = ui.input("Remote fleet", value=s.fleet_remote).classes("w-full")
         contexts = ui.input("Разрешённые kube context, через запятую", value=", ".join(s.allowed_contexts)).classes("w-full")
         namespace = ui.input("Namespace прогонов", value=s.namespace).classes("w-full")
@@ -63,4 +95,4 @@ def settings_page(ctx: AppContext) -> None:
             s.save(ctx.paths)
             ui.notify("Сохранено. Пробросы и зеркало применят новые значения после перезапуска сервиса.")
 
-        ui.button("Сохранить", on_click=save).props("unelevated no-caps")
+        ui.button("Сохранить настройки сервиса", on_click=save).props("unelevated no-caps")

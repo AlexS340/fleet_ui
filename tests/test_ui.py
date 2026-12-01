@@ -104,7 +104,7 @@ async def test_settings_page_saves(user: User) -> None:
     shared = user.find(kind=ui.checkbox).elements.pop()
     assert shared.value is False
     shared.set_value(True)
-    user.find("Сохранить").click()
+    user.find("Сохранить настройки сервиса").click()
     await user.should_see("Сохранено")
     assert Settings.load(fakes.CTX.paths).results.allow_shared_bucket is True
 
@@ -848,14 +848,18 @@ async def test_select_openrouter_model_and_refresh_catalog(user: User, monkeypat
     await ctx.manager.prepare("master")
     catalog = AsyncMock(side_effect=[["provider/model"], []])
     monkeypatch.setattr(ctx.benches, "openrouter_models", catalog)
+    balance = AsyncMock(side_effect=["Остаток по ключу: 3,75 USD", ValueError()])
+    monkeypatch.setattr(ctx.benches, "openrouter_balance", balance)
     await user.open("/runs")
     user.find("Запустить бенч").click()
     _select(user, "Модель").set_value("openrouter")
     await user.should_see("0 GPU для инференса")
     await asyncio.sleep(0.05)
+    await user.should_see("Остаток по ключу: 3,75 USD")
     model = _select(user, "Модель OpenRouter")
     assert model.options == ["provider/model"]
     model.set_value("provider/model")
     user.find("Обновить модели").click()
     await user.should_see("Шлюз вернул пустой каталог")
+    await user.should_see("Остаток по ключу недоступен")
     assert model.value is None

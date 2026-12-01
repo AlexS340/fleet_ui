@@ -74,7 +74,9 @@ async def test_two_accounts_and_shared_summary(user: User) -> None:
     local = next(iter(user.find(marker="local-datasets").elements))
     assert [row["id"] for row in local.rows] == ["local-alice"]
     assert (await client.get("/runs/bob-cowork")).status_code == 404
-    assert (await client.get("/settings")).status_code == 403
+    await user.open("/settings")
+    await user.should_see("Личный ключ OpenRouter")
+    await user.should_not_see("Remote fleet")
 
     alice = Access(ctx.store, Identity("alice"))
     await user.open("/measurements")
@@ -287,3 +289,25 @@ async def test_cluster_history_is_admin_only(user: User) -> None:
     await login(user.http_client, "operator")
     await user.open("/cluster")
     await user.should_see("История Workflow")
+
+
+async def test_personal_openrouter_key_settings(user: User) -> None:
+    ctx = fakes.CTX
+    client = user.http_client
+    for name in ("alice", "bob"):
+        await login(client, name)
+        await user.open("/settings")
+        await user.should_not_see("Remote fleet")
+        await user.should_see("Ключ ещё не задан")
+        field = user.find("Новый API-ключ", kind=ui.input)
+        field.type(f"{name}-test-key")
+        user.find("Сохранить ключ", kind=ui.button).click()
+        await user.should_see("Ключ сохранён")
+        assert next(iter(field.elements)).value == ""
+        await client.post("/test-logout", headers={"X-Fleet-Logout": "1"})
+    await login(client, "alice")
+    await user.open("/settings")
+    assert "alice-test-key" not in (await client.get("/settings")).text
+    user.find("Удалить ключ", kind=ui.button).click()
+    await user.should_see("Ключ ещё не задан")
+    assert ctx.benches.openrouter_keys.get("bob") == "bob-test-key"

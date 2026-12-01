@@ -45,6 +45,7 @@ from fleet_console.runner import CommandError, Runner, StageFiles, attach, inter
 from fleet_console.settings import Paths, Settings, scrub
 from fleet_console.store import BenchRun, Store
 from fleet_console.store.db import LOCAL_OWNER
+from fleet_console.store.openrouter_keys import OpenRouterKeys
 
 Clock = Callable[[], datetime]
 PodFinder = Callable[[], Awaitable[str]]
@@ -141,6 +142,7 @@ class BenchManager:
         self.paths = paths
         self.settings = settings
         self.secrets = secrets
+        self.openrouter_keys = OpenRouterKeys(paths.home)
         self.mlsc_pod = mlsc_pod
         self.observer = observer
         self.sessions = sessions
@@ -315,10 +317,15 @@ class BenchManager:
             env["FLEET_DATASETS_ROOT"] = str(root)
         return env
 
-    async def openrouter_models(self) -> list[str]:
+    def _openrouter_connection(self, owner: str) -> tuple[str, str, str]:
         bastion = self.settings.bastion
-        return await openrouter.models(self.runner, openrouter.origin(), self.secrets().get("OPENROUTER_TOKEN", ""),
-                                       bastion.socks_proxy if bastion.ssh_host else "")
+        return openrouter.origin(), self.openrouter_keys.get(owner), bastion.socks_proxy if bastion.ssh_host else ""
+
+    async def openrouter_models(self, owner: str) -> list[str]:
+        return await openrouter.models(self.runner, *self._openrouter_connection(owner))
+
+    async def openrouter_balance(self, owner: str) -> str:
+        return await openrouter.balance(self.runner, *self._openrouter_connection(owner))
 
     async def print_config(self, spec: BenchSpec, run_id: str | None = None) -> tuple[dict[str, Any] | None, str]:
         """`--print-config` с заглушками секретов: resolved.yaml без токенов; ошибка Hydra — текстом."""
@@ -397,7 +404,7 @@ class BenchManager:
         if spec.openrouter:
             if spec.session or spec.jobs != 1 or spec.upstream != openrouter.origin():
                 raise BenchError("Некорректные параметры источника OpenRouter")
-            if spec.model_name not in await self.openrouter_models():
+            if spec.model_name not in await self.openrouter_models(access.id if access else LOCAL_OWNER):
                 raise BenchError("Модель исчезла из каталога OpenRouter. Обновите список")
         try:
             root = private_root(self.settings)
@@ -413,7 +420,7 @@ class BenchManager:
             raise BenchError(error)
         actual = from_resolved(resolved, revision=preview.revision, context=preview.cluster.split(" · ")[0],
                                run_dir=spec.run_dir, session=spec.session.id if spec.session else "")
-        await self._validate_resolved(spec, resolved, actual)
+        await self._validate_resolved(spec, resolved, actual, access.id if access else LOCAL_OWNER)
         harbor_check = await self.check_harbor_tasks(spec, resolved)
         if not harbor_check.ok:
             raise BenchError(harbor_check.detail)
@@ -460,12 +467,12 @@ class BenchManager:
         await self.dispatch()
         return self.get(run.id)
 
-    async def _validate_resolved(self, spec: BenchSpec, resolved: dict, preview: Preview) -> None:
+    async def _validate_resolved(self, spec: BenchSpec, resolved: dict, preview: Preview, owner: str) -> None:
         system = resolved.get("system") or {}
         if not spec.openrouter and ("openrouter" in resolved or preview.inference == "openrouter"):
             raise BenchError("Источник модели изменился в итоговом конфиге")
-        if spec.openrouter and (spec.upstream != openrouter.origin() or not self.secrets().get("OPENROUTER_TOKEN")):
-            raise BenchError("Проверьте шлюз и OPENROUTER_TOKEN сервиса")
+        if spec.openrouter and (spec.upstream != openrouter.origin() or not self.openrouter_keys.get(owner)):
+            raise BenchError("Проверьте шлюз и личный ключ OpenRouter в настройках")
         if preview.run_id != spec.run_id:
             raise BenchError("Итоговый конфиг меняет ID прогона")
         if problem := await model_route_problem(spec, resolved, preview, self.runner, self.settings, session_ready=True):
@@ -892,7 +899,7 @@ class BenchManager:
                     ok = resolved is not None
                     if ok and self.store.request(run_id):
                         actual = from_resolved(resolved)
-                        await self._validate_resolved(spec, resolved, actual)
+                        await self._validate_resolved(spec, resolved, actual, run.owner_id)
                         if not spec.session and actual.gpu_total != self.store.request(run_id)["gpu"]:
                             raise BenchError("Число GPU изменилось после принятия заявки; создайте новый прогон")
                     if not ok:
@@ -1011,7 +1018,7 @@ class BenchManager:
             sid = self.store.start_bench_stage(run_id, stage, shlex.join(proxy.owner_argv(spec, steps)), str(proxy.owner(spec).log))
             try:
                 if stage == "proxy_start":
-                    await proxy.start(self.runner, spec, self.secrets().get("OPENROUTER_TOKEN", ""))
+                    await proxy.start(self.runner, spec, self.openrouter_keys.get(self.get(run_id).owner_id))
                 else:
                     await proxy.stop(self.runner, spec)
             except Exception:

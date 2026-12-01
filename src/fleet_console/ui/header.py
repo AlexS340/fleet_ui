@@ -22,28 +22,32 @@ def build_header(ctx: AppContext) -> None:
 
     @ui.refreshable
     def status_row() -> None:
+        try:
+            admin = ctx.access.admin
+        except AccessDenied:
+            return  # Обновление могло попасть в очередь непосредственно перед выходом.
         ks = ctx.kube_status
         ok = ks.allowed and ks.ready and not ks.missing_permissions
         kube_color = "positive" if ok else ("negative" if ks.error else "grey-7")
         _chip(f"{ks.context or 'context?'} · {ctx.settings.namespace}", kube_color, lambda: _kube_dialog(ctx, holder))
-        if ctx.access.admin:
+        if admin:
             for fwd in ctx.supervisor.forwards:
                 st = ctx.supervisor.state(fwd.name)
                 _chip(fwd.title, STATUS_COLORS[st.status], lambda name=fwd.name: _forward_dialog(ctx, name, holder))
         guard = ctx.guard
-        if ctx.access.admin and guard.reasons:
+        if admin and guard.reasons:
             ok = guard.active or not guard.supported
             _chip(f"без сна · {len(guard.reasons)}", "positive" if ok else "negative", lambda: _guard_dialog(ctx, holder))
             if guard.battery and not guard.battery.on_ac:
                 _chip(f"батарея {guard.battery.percent}%", "warning", lambda: _guard_dialog(ctx, holder))
-        if ctx.access.admin and guard.last_sleep is not None:
+        if admin and guard.last_sleep is not None:
             _chip(f"Mac спал {guard.last_sleep.minutes} мин", "warning", lambda: _sleep_dialog(ctx, holder, status_row.refresh))
         ui.link(_cluster_text(ctx), "/cluster").classes("text-white")
         ui.link("Модели", "/models").classes("text-white")
         ui.link(_benches_text(ctx), "/runs").classes("text-white")
         ui.link("Мои замеры", "/measurements").classes("text-white")
         ui.label(_fetch_text(ctx)).classes("text-sm text-white opacity-80 hidden sm:inline")  # на узком экране шапка в 2 строки
-        if ctx.access.admin:
+        if admin:
             ui.button("Актуализировать", on_click=fetch).props("flat dense no-caps").classes("text-white")
 
     async def fetch() -> None:
@@ -55,8 +59,8 @@ def build_header(ctx: AppContext) -> None:
         ui.link("Fleet Console", "/").classes("text-lg text-white no-underline mr-2")
         status_row()
         with ui.row().classes("items-center gap-2 ml-auto text-white"):
+            ui.link("Настройки", "/settings").classes("text-white")
             if ctx.access.admin:
-                ui.link("Настройки", "/settings").classes("text-white")
                 ui.link("Админка", "/admin").classes("text-white")
             profile_control(ctx)
 

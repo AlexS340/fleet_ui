@@ -64,7 +64,7 @@ async def start(runner: Runner, spec: BenchSpec, token: str) -> None:
         if spec.upstream != origin():
             raise ValueError("Шлюз OpenRouter изменился. Создайте новый прогон")
         if not token:
-            raise ValueError("Отсутствует OPENROUTER_TOKEN")
+            raise ValueError("Владелец прогона ещё не задал ключ OpenRouter в настройках")
         if await resources(runner, spec) or (spec.run_dir / "proxy.json").exists():
             raise RuntimeError("Остались ресурсы предыдущей попытки. Завершите очистку прогона")
         ready.unlink(missing_ok=True)

@@ -93,7 +93,12 @@ async def test_cleanup_retries_after_partial_failure_and_checks_state(router):
 async def test_openrouter_start_to_measure_across_two_waves(router, monkeypatch):
     h, spec = router
     monkeypatch.delenv("OPENROUTER_URL", raising=False)
-    h.mgr.secrets = lambda: {"OPENROUTER_TOKEN": "private-key"}
+    from fleet_console.auth import Access, Identity
+    h.store.register_user("alice")
+    h.store.reserve_draft(spec.run_id, "alice", spec.sha)
+    h.mgr.openrouter_keys.save("@local", "other-key")
+    h.mgr.openrouter_keys.save("alice", "private-key")
+    access = Access(h.store, Identity("alice"))
     h.mgr.openrouter_models = AsyncMock(return_value=[spec.model_name])
     h.settings.bench.requeue_rounds = 0
     original = next(handler for prefix, handler in h.runner.handlers if prefix == ("uv", "run"))
@@ -116,7 +121,7 @@ async def test_openrouter_start_to_measure_across_two_waves(router, monkeypatch)
     h.runner.handlers.insert(0, (("uv", "run"), fleet))
     async def start(*args):
         nonlocal launched
-        assert not launched
+        assert not launched and args[-1] == "private-key"
         launched = True
     async def stop(*args):
         nonlocal launched
@@ -136,7 +141,8 @@ async def test_openrouter_start_to_measure_across_two_waves(router, monkeypatch)
         h.observer.runs.at = None
     h.argo_active = 1
     h.mgr.sleep = advance
-    run = await h.mgr.start(spec, ref="master", preview=Preview())
+    run = await h.mgr.start(spec, ref="master", preview=Preview(), access=access)
+    h.mgr.openrouter_models.assert_awaited_once_with("alice")
     await h.mgr.tasks[run.id]
     run = h.mgr.get(run.id)
     assert run.status == "done", run.error
@@ -187,3 +193,59 @@ async def test_ready_owner_survives_manager_restart_until_release(router, monkey
         assert not proxy.owner(restored).alive()
     finally:
         (spec.run_dir / "proxy.release").touch()
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ({"limit_remaining": 3.75}, "Остаток по ключу: 3,75 USD"),
+    ({"limit_remaining": 0}, "Остаток по ключу: 0,00 USD"),
+    ({"limit_remaining": 0.003}, "Остаток по ключу: < 0,01 USD"),
+    ({"limit": None, "limit_remaining": None}, "Лимит ключа не задан"),
+])
+async def test_key_balance(body, expected):
+    runner = FakeRunner()
+    runner.on("curl", stdout=json.dumps({"data": body}) + "\n200")
+    assert await gateway.balance(runner, "https://openrouter.ai", "alice-key", "") == expected
+    argv, meta = runner.calls[0]
+    assert argv[-1] == "https://openrouter.ai/api/v1/key"
+    assert "alice-key" not in repr(argv) and meta["stdin"] == "Authorization: Bearer alice-key\n"
+
+
+async def test_litellm_budget_uses_same_gateway_without_key_in_url():
+    runner = FakeRunner()
+    def response(argv):
+        body = '{"info":{"max_budget":20,"spend":7.5,"token":"sensitive"}}\n200' if argv[-1].endswith("/key/info") else "missing\n404"
+        return Result(argv, 0, body)
+    runner.on("curl", result=response)
+    assert await gateway.balance(runner, gateway.DEFAULT_ORIGIN, "bob-key", "") == "Остаток по ключу: 12,50 USD"
+    assert all(argv[-1].startswith(gateway.DEFAULT_ORIGIN + "/") and "bob-key" not in repr(argv)
+               for argv, _ in runner.calls)
+
+
+def test_user_keys_are_isolated_private_and_persistent(tmp_path):
+    from fleet_console.store.openrouter_keys import OpenRouterKeys
+
+    keys = OpenRouterKeys(tmp_path)
+    keys.save("alice", "alice-key")
+    keys.save("bob", "bob-key")
+    keys.save("alice", "replacement")
+    restored = OpenRouterKeys(tmp_path)
+    assert restored.get("alice") == "replacement" and restored.get("bob") == "bob-key"
+    assert keys.directory.stat().st_mode & 0o777 == 0o700
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in keys.directory.iterdir())
+    restored.remove("alice")
+    assert keys.get("alice") == "" and keys.get("bob") == "bob-key"
+
+
+async def test_key_info_falls_back_on_missing_route_only():
+    runner = FakeRunner()
+    def response(argv):
+        body = "missing\n404" if argv[-1].endswith("/key/info") else '{"data":{"limit_remaining":1.25}}\n200'
+        return Result(argv, 0, body)
+    runner.on("curl", result=response)
+    assert await gateway.balance(runner, gateway.DEFAULT_ORIGIN, "test-key", "") == "Остаток по ключу: 1,25 USD"
+    assert len(runner.calls) == 2
+    denied = FakeRunner()
+    denied.on("curl", stdout="private data\n401")
+    with pytest.raises(ValueError, match="HTTP 401"):
+        await gateway.balance(denied, gateway.DEFAULT_ORIGIN, "test-key", "")
+    assert len(denied.calls) == 1

@@ -108,15 +108,19 @@ def run_checks(
     issues: list[Issue],
     session_status: str | None = None,
     openrouter: bool = False,
+    personal_key: bool = False,
     worktree_clean: bool = True,
     overlay_drift: list[str] | None = None,
 ) -> list[Check]:
     checks: list[Check] = []
-    names = [("OPENROUTER_TOKEN" if openrouter and n == "MLSC_TOKEN" else n) for n in SECRET_NAMES]
+    names = [n for n in SECRET_NAMES if not (openrouter and n == "MLSC_TOKEN")]
+    if openrouter:
+        checks.append(Check("openrouter_key", "Личный ключ OpenRouter", "ok" if personal_key else "fail",
+                            "задан" if personal_key else "Задайте ключ на странице «Настройки»"))
     missing = [n for n in names if not secrets.get(n)]
     checks.append(
         Check(
-            "secrets", f"{names[0]} и S3-креды", "fail" if missing else "ok",
+            "secrets", "S3-креды" if openrouter else "MLSC_TOKEN и S3-креды", "fail" if missing else "ok",
             "нет: " + ", ".join(missing) + " (secrets.env, профиль gcvmfleet в файле ключей S3 или окружение)" if missing else "есть",
         )
     )

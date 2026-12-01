@@ -1,6 +1,7 @@
 """Каталог настроенного шлюза OpenRouter. Bearer передаётся curl только через stdin."""
 
 import json
+import math
 import os
 import re
 from urllib.parse import urlsplit
@@ -19,27 +20,84 @@ def origin() -> str:
     return value
 
 
-async def models(runner: Runner, upstream: str, token: str, proxy: str) -> list[str]:
+class GatewayError(ValueError):
+    def __init__(self, path: str, status: str):
+        self.status = status
+        super().__init__(f"OpenRouter {path} вернул HTTP {status}")
+
+
+async def _get(runner: Runner, upstream: str, token: str, proxy: str, path: str) -> dict:
     if not token or any(ord(c) < 33 or ord(c) > 126 for c in token):
-        raise ValueError("Проверьте OPENROUTER_TOKEN в окружении сервиса или secrets.env")
+        raise ValueError("Задайте личный ключ OpenRouter в настройках")
     cmd = ["curl", "--disable", "--silent", "--show-error", "--max-time", "12",
            "--header", "@-", "--write-out", "\\n%{http_code}"]
     if proxy:
         cmd.extend(["--proxy", proxy])
-    response = await runner.run([*cmd, upstream + "/v1/models"], stdin=f"Authorization: Bearer {token}\n", timeout=15)
+    response = await runner.run([*cmd, upstream + path], stdin=f"Authorization: Bearer {token}\n", timeout=15)
     if not response.ok:
         raise ValueError("Шлюз OpenRouter недоступен. Проверьте соединение и настройки бастиона")
     body, _, code = response.stdout.rpartition("\n")
     if code != "200":
-        raise ValueError(f"OpenRouter /v1/models вернул HTTP {code[:3]}")
+        raise GatewayError(path, code if re.fullmatch(r"[0-9]{3}", code) else "—")
     try:
-        data = json.loads(body)["data"]
+        payload = json.loads(body)
+    except ValueError:
+        raise ValueError("Шлюз OpenRouter вернул некорректный JSON") from None
+    if not isinstance(payload, dict):
+        raise ValueError("Некорректный ответ шлюза OpenRouter")  # noqa: TRY004 — ошибка данных шлюза
+    return payload
+
+
+async def models(runner: Runner, upstream: str, token: str, proxy: str) -> list[str]:
+    payload = await _get(runner, upstream, token, proxy, "/v1/models")
+    try:
+        data = payload["data"]
         if not isinstance(data, list):
             raise TypeError
         ids = (item.get("id") if isinstance(item, dict) else item for item in data)
         return sorted({model for model in ids if isinstance(model, str) and model and model.isprintable() and "${" not in model})
     except (ValueError, KeyError, TypeError) as exc:
         raise ValueError("Некорректный ответ каталога OpenRouter") from exc
+
+
+def _amount(value: object) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("Шлюз не сообщил остаток по ключу")
+    return value
+
+
+async def balance(runner: Runner, upstream: str, token: str, proxy: str) -> str:
+    # Корпоративный шлюз использует виртуальные ключи LiteLLM. Оба запроса
+    # остаются на настроенном origin; токен передаётся только в заголовке.
+    if upstream == "https://openrouter.ai":
+        paths = ("/api/v1/key",)
+    elif upstream == DEFAULT_ORIGIN:
+        paths = ("/key/info", "/v1/key")
+    else:
+        paths = ("/v1/key", "/key/info")
+    for path in paths:
+        try:
+            payload = await _get(runner, upstream, token, proxy, path)
+            break
+        except GatewayError as exc:
+            if exc.status not in {"404", "405"} or path == paths[-1]:
+                raise
+    if path == "/key/info":
+        info = payload.get("info")
+        if not isinstance(info, dict) or "max_budget" not in info:
+            raise ValueError("Шлюз не сообщил лимит ключа")
+        if info["max_budget"] is None:
+            return "Лимит ключа не задан"
+        remaining = _amount(info["max_budget"]) - _amount(info.get("spend"))
+    else:
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise ValueError("Шлюз не сообщил остаток по ключу")
+        if data.get("limit_remaining") is None and "limit" in data and data["limit"] is None:
+            return "Лимит ключа не задан"
+        remaining = _amount(data.get("limit_remaining"))
+    amount = "< 0,01" if 0 < remaining < 0.01 else f"{max(0, remaining):.2f}".replace(".", ",")
+    return f"Остаток по ключу: {amount} USD"
 
 
 def permissions() -> list[tuple[str, str, str]]:

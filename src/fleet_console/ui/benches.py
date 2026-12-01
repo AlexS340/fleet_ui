@@ -423,7 +423,8 @@ def _new_bench_dialog(
             queue, priority = job_options_select()
         with ui.row().classes("w-full items-end") as router_fields:
             router_model = ui.select([], label="Модель OpenRouter", with_input=True).classes("flex-1").mark("router-model")
-            reload_models = ui.button("Обновить модели", on_click=lambda: load_models()).props("flat no-caps")
+            reload_models = ui.button("Обновить модели", on_click=lambda: refresh_router()).props("flat no-caps")
+            balance_note = ui.label().classes("text-sm")
             catalog_note = ui.label().classes("text-sm")
         with ui.row().classes("w-full gap-3 flex-wrap items-end"):
             agents = groups.get("harbor/agent", [])
@@ -504,8 +505,9 @@ def _new_bench_dialog(
         catalog_time = None
         wanted_model = None
         loading_models = False
+        loading_balance = False
 
-        async def load_models() -> None:
+        async def load_models(owner: str) -> None:
             nonlocal catalog_time, loading_models, wanted_model
             if loading_models or model_select.value != "openrouter":
                 return
@@ -514,7 +516,7 @@ def _new_bench_dialog(
             catalog_note.set_text("Загрузка моделей…")
             selected = router_model.value or wanted_model
             try:
-                ids = await ctx.benches.openrouter_models()
+                ids = await ctx.benches.openrouter_models(owner)
                 router_model.set_options(ids, value=selected if selected in ids else None)
                 catalog_note.set_text(("Сохранённая модель недоступна. Выберите другую" if selected and selected not in ids else "")
                                       if ids else "Шлюз вернул пустой каталог")
@@ -529,9 +531,32 @@ def _new_bench_dialog(
                 loading_models = False
                 mark_model_config_changed()
 
+        async def refresh_balance(owner: str) -> None:
+            nonlocal loading_balance
+            if loading_balance:
+                return
+            loading_balance = True
+            balance_note.set_text("Проверяем остаток по ключу…")
+            try:
+                balance_note.set_text(await ctx.benches.openrouter_balance(owner))
+            except (OSError, ValueError, RuntimeError):
+                balance_note.set_text("Остаток по ключу недоступен")
+            finally:
+                loading_balance = False
+
+        async def refresh_router() -> None:
+            if loading_models or model_select.value != "openrouter":
+                return
+            owner = ctx.access.id
+            await asyncio.gather(load_models(owner), refresh_balance(owner))
+
         async def load_on_select() -> None:
-            if model_select.value == "openrouter" and (catalog_time is None or asyncio.get_running_loop().time() - catalog_time > 60):
-                await load_models()
+            if model_select.value != "openrouter":
+                return
+            if catalog_time is None or asyncio.get_running_loop().time() - catalog_time > 60:
+                await refresh_router()
+            else:
+                await refresh_balance(ctx.access.id)
 
         def refresh_gpu() -> None:
             selected_mapping = registry.get(str(dataset_select.value or ""))
@@ -569,7 +594,7 @@ def _new_bench_dialog(
                 key = "openrouter"
                 wanted_model = preset.model_name
                 router_model.set_value(wanted_model if wanted_model in router_model.options else None)
-                ui.timer(0, load_models, once=True)
+                ui.timer(0, refresh_router, once=True)
             problems = compatibility(preset, groups, revision.profile.steps, [])
             if session_id and key not in model_options:
                 problems.append("исходная сессия модели не готова или недоступна; выберите модель")
@@ -764,7 +789,8 @@ def _new_bench_dialog(
                 foreign = {v.model for v in ctx.observer.mlsc.data or [] if not any(o.owns_version(v.version_id, v.application) for o in ctx.store.own_runs().values())}
                 draft.drift = await _overlay_drift(ctx, spec, revision.info.sha)
                 draft.checks = run_checks(
-                    secrets=ctx.benches.secrets(), kube=ctx.kube_status, profile=revision.profile, own_model=not spec.openrouter and spec.session is None, openrouter=spec.openrouter, resolved=draft.resolved,
+                    secrets=ctx.benches.secrets(), personal_key=bool(ctx.benches.openrouter_keys.get(ctx.access.id)) if spec.openrouter else False,
+                    kube=ctx.kube_status, profile=revision.profile, own_model=not spec.openrouter and spec.session is None, openrouter=spec.openrouter, resolved=draft.resolved,
                     resolve_error=draft.resolve_error, datasets_root=ctx.settings.datasets_root_path(), mappings=mappings, registry_errors=registry_errors,
                     foreign_models=foreign, model_name=spec.effective_model or draft.preview.model, agent=spec.agent, recipe=spec.recipe,
                     dataset=spec.dataset_label, issues=load_issues(), session_status=session_status, overlay_drift=[d.summary for d in draft.drift],
