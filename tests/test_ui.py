@@ -837,3 +837,25 @@ async def test_admin_argo_history_finds_deleted_workflow(user: User) -> None:
     await user.should_see("Argo · backoff")
     await user.should_see("Workflow в работе 1, в ожидании 1")
     await user.should_see("Сабмиттер работает, в очереди 12")
+
+
+async def test_select_openrouter_model_and_refresh_catalog(user: User, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    ctx = fakes.CTX
+    monkeypatch.setitem(fakes.GROUPS, "openrouter", ["common"])
+    monkeypatch.setitem(fakes.GROUPS, "mode", ["openrouter"])
+    await ctx.manager.prepare("master")
+    catalog = AsyncMock(side_effect=[["provider/model"], []])
+    monkeypatch.setattr(ctx.benches, "openrouter_models", catalog)
+    await user.open("/runs")
+    user.find("Запустить бенч").click()
+    _select(user, "Модель").set_value("openrouter")
+    await user.should_see("0 GPU для инференса")
+    await asyncio.sleep(0.05)
+    model = _select(user, "Модель OpenRouter")
+    assert model.options == ["provider/model"]
+    model.set_value("provider/model")
+    user.find("Обновить модели").click()
+    await user.should_see("Шлюз вернул пустой каталог")
+    assert model.value is None

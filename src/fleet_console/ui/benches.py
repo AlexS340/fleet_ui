@@ -53,6 +53,7 @@ from fleet_console.compose.reuse import config_path, preset_from_run
 from fleet_console.context import AppContext
 from fleet_console.fleetref.manager import PrepareError, ReadyRevision
 from fleet_console.fleetref.profile import CONFIGS_REL, list_groups
+from fleet_console.connect import openrouter
 from fleet_console.models.compose import recipe_summary
 from fleet_console.observe.argo import TaskWorkflow, argo_ui_url, workflow_url
 from fleet_console.observe.s3 import S3Object, TaskResult, failed_selection, scan_results
@@ -414,10 +415,16 @@ def _new_bench_dialog(
         for s in ctx.sessions.sessions(active_only=True):
             if s.status == "ready" and s.owner_id == ctx.access.id:
                 model_options[SESSION_PREFIX + s.id] = f"сессия: {s.model} · {s.replicas} реплик · версия {s.version_id}"
+        if "common" in revision.profile.groups.get("openrouter", []) and "openrouter" in revision.profile.groups.get("mode", []):
+            model_options["openrouter"] = "OpenRouter"
         with ui.row().classes("w-full gap-3 flex-wrap items-end"):
             model_select = ui.select(model_options, value=next(iter(model_options), None), label="Модель", with_input=True).classes("flex-1 min-w-[18rem]")
             model_name = ui.input("Имя модели (уникальный суффикс добавится автоматически)").classes("flex-1 min-w-[14rem]")
             queue, priority = job_options_select()
+        with ui.row().classes("w-full items-end") as router_fields:
+            router_model = ui.select([], label="Модель OpenRouter", with_input=True).classes("flex-1").mark("router-model")
+            reload_models = ui.button("Обновить модели", on_click=lambda: load_models()).props("flat no-caps")
+            catalog_note = ui.label().classes("text-sm")
         with ui.row().classes("w-full gap-3 flex-wrap items-end"):
             agents = groups.get("harbor/agent", [])
             agent_select = ui.select({a: label_of("harbor/agent", a) for a in agents}, value=agents[0] if agents else None, label="Агент · harbor/agent", with_input=True).classes(
@@ -436,7 +443,7 @@ def _new_bench_dialog(
         with ui.row().classes("gap-3 flex-wrap items-end"):
             jobs = ui.number("Реплики", value=1, min=1, precision=0).classes("w-20")
             apr = ui.number("Агентов на реплику", value=1, min=1, precision=0).classes("w-36")
-            task_limit = ui.number("Лимит задач (пусто — все)", value=None, min=1, precision=0).classes("w-48")
+            task_limit = ui.number("Лимит задач (пусто — все)", value=None, min=1, precision=0).classes("w-56")
             repeats = ui.number("Попыток на задачу", value=1, min=1, step=1).classes("w-36")
             profile = ui.select(groups.get("execution", ["production"]), value="production" if "production" in groups.get("execution", []) else None, label="Профиль").classes("w-32")
             inference = ui.select({"litellm": "litellm", "nginx": "nginx"}, value="litellm", label="Маршрут").classes("w-24")
@@ -494,14 +501,54 @@ def _new_bench_dialog(
         def is_session() -> bool:
             return str(model_select.value or "").startswith(SESSION_PREFIX)
 
+        catalog_time = None
+        wanted_model = None
+        loading_models = False
+
+        async def load_models() -> None:
+            nonlocal catalog_time, loading_models, wanted_model
+            if loading_models or model_select.value != "openrouter":
+                return
+            loading_models = True
+            reload_models.disable()
+            catalog_note.set_text("Загрузка моделей…")
+            selected = router_model.value or wanted_model
+            try:
+                ids = await ctx.benches.openrouter_models()
+                router_model.set_options(ids, value=selected if selected in ids else None)
+                catalog_note.set_text(("Сохранённая модель недоступна. Выберите другую" if selected and selected not in ids else "")
+                                      if ids else "Шлюз вернул пустой каталог")
+                catalog_time = asyncio.get_running_loop().time()
+                wanted_model = None
+            except (OSError, ValueError, RuntimeError) as exc:
+                router_model.set_options([], value=None)
+                catalog_note.set_text(str(exc))
+                catalog_time = None
+            finally:
+                reload_models.enable()
+                loading_models = False
+                mark_model_config_changed()
+
+        async def load_on_select() -> None:
+            if model_select.value == "openrouter" and (catalog_time is None or asyncio.get_running_loop().time() - catalog_time > 60):
+                await load_models()
+
         def refresh_gpu() -> None:
             selected_mapping = registry.get(str(dataset_select.value or ""))
             custom_row.set_visibility(admin and is_path_dataset() and not (selected_mapping and selected_mapping.name in local_items))
-            model_name.set_visibility(not is_session())
-            priority.set_visibility(bool(model_select.value) and not is_session())
-            queue.set_visibility(bool(model_select.value) and not is_session())
+            router = model_select.value == "openrouter"
+            router_fields.set_visibility(router)
+            inference.set_visibility(not router)
+            jobs.set_visibility(not router)
+            apr.props('label="Параллельных агентов"' if router else 'label="Агентов на реплику"')
+            model_name.set_visibility(not is_session() and not router)
+            priority.set_visibility(bool(model_select.value) and not is_session() and not router)
+            queue.set_visibility(bool(model_select.value) and not is_session() and not router)
             n = int(jobs.value or 1)
             if model_select.value not in model_options:
+                return
+            if router:
+                gpu_label.set_text("OpenRouter · 0 GPU для инференса")
                 return
             if is_session():
                 s = ctx.access.session(model_select.value[len(SESSION_PREFIX):])
@@ -515,9 +562,14 @@ def _new_bench_dialog(
             gpu_label.set_text(f"GPU: {n} × {gpu} = {n * gpu} · лимит агентов {n} × {int(apr.value or 1)} = {n * int(apr.value or 1)}" if gpu else f"лимит агентов {n * int(apr.value or 1)}")
 
         def fill_setup(preset: Preset, *, session_id: str | None = None, exact: bool = False) -> None:
-            nonlocal setup
+            nonlocal setup, wanted_model
             setup = preset
             key = SESSION_PREFIX + session_id if session_id else OWN_MODEL_PREFIX + preset.model
+            if preset.inference == "openrouter":
+                key = "openrouter"
+                wanted_model = preset.model_name
+                router_model.set_value(wanted_model if wanted_model in router_model.options else None)
+                ui.timer(0, load_models, once=True)
             problems = compatibility(preset, groups, revision.profile.steps, [])
             if session_id and key not in model_options:
                 problems.append("исходная сессия модели не готова или недоступна; выберите модель")
@@ -525,7 +577,7 @@ def _new_bench_dialog(
             preset_note.classes(replace="text-xs whitespace-pre-wrap " + ("text-negative" if problems else "opacity-70"))
             if key in model_options or exact:
                 model_select.set_value(key if key in model_options else None)
-            model_name.set_value(preset.model_name)
+            model_name.set_value("" if preset.inference == "openrouter" else preset.model_name)
             if preset.agent in agent_select.options or exact:
                 agent_select.set_value(preset.agent if preset.agent in agent_select.options else None)
             if isinstance(preset.dataset, str):
@@ -545,7 +597,7 @@ def _new_bench_dialog(
             task_limit.set_value(preset.execution.task_limit)
             if preset.execution.profile in profile.options or exact:
                 profile.set_value(preset.execution.profile if preset.execution.profile in profile.options else None)
-            inference.set_value(preset.inference)
+            inference.set_value("litellm" if preset.inference == "openrouter" else preset.inference)
             saved_repeats, preset_overrides = preset.repeat_option()
             repeats.set_value(saved_repeats)
             saved_priority, saved_queue, overrides = split_job_options(preset_overrides)
@@ -558,7 +610,7 @@ def _new_bench_dialog(
             sync_manual_fields()
 
         async def apply_preset(name: str | None) -> None:
-            nonlocal setup
+            nonlocal setup, wanted_model
             mark_model_config_changed()
             preset = by_key.get(name or "")
             if preset is None:
@@ -584,7 +636,7 @@ def _new_bench_dialog(
 
         def sync_manual_fields() -> None:
             frozen = bool(carry_files.value and setup and "exp.yaml" in setup.config_files)
-            for element in (model_select, agent_select, dataset_select, custom_path, custom_benchmark, custom_mapping,
+            for element in (model_select, router_model, agent_select, dataset_select, custom_path, custom_benchmark, custom_mapping,
                             apr, task_limit, profile, inference, harbor_job_text):
                 element.set_enabled(not frozen)
             repeats.set_enabled(not (frozen or draft.manual))
@@ -610,8 +662,11 @@ def _new_bench_dialog(
             if model_select.value not in model_options or agent_select.value not in agent_select.options or dataset_select.value not in dataset_select.options:
                 raise BenchError("выберите модель, агента и датасет из списка")
             if not admin and (profile.value not in profile.options or inference.value not in {"litellm", "nginx"}
-                              or not re.fullmatch(r"[A-Za-z0-9_.-]*", model_name.value or "")):
+                              or (model_select.value != "openrouter" and not re.fullmatch(r"[A-Za-z0-9_.-]*", model_name.value or ""))):
                 raise BenchError("проверьте профиль, маршрут и имя модели")
+            router = model_select.value == "openrouter"
+            if router and (not router_model.value or router_model.value not in router_model.options or loading_models):
+                raise BenchError("Выберите доступную модель OpenRouter")
             dataset = dataset_value()
             if isinstance(dataset, DatasetRef) and not (dataset.path and dataset.benchmark):
                 raise BenchError("для своего датасета нужны путь и benchmark")
@@ -631,6 +686,8 @@ def _new_bench_dialog(
                 raise BenchError("harbor_job должен быть словарём")
             session = None
             recipe = str(model_select.value)[len(OWN_MODEL_PREFIX):]
+            if router:
+                recipe = "openrouter"
             if is_session():
                 session_id = str(model_select.value)[len(SESSION_PREFIX):]
                 ctx.access.session(session_id)
@@ -638,9 +695,9 @@ def _new_bench_dialog(
                 recipe = session.recipe
             overrides = ([line.strip() for line in (extra.value or "").splitlines() if line.strip()] if admin
                          else split_job_options(setup.repeat_option()[1])[2] if setup else [])
-            if not session and priority.value in JOB_PRIORITIES:
+            if not router and not session and priority.value in JOB_PRIORITIES:
                 overrides.append(f"{JOB_PRIORITY_OVERRIDE}={priority.value}")
-            if not session and queue.value in JOB_QUEUES:
+            if not router and not session and queue.value in JOB_QUEUES:
                 overrides.append(f"++{JOB_QUEUE_KEY}={queue.value}")
             preset_name = setup.name if setup and not source else ""
             base_preset = (preset_select.value if preset_select.value and preset_select.value not in personal_by_key
@@ -657,10 +714,11 @@ def _new_bench_dialog(
                 item = ctx.user_dataset(item.id)
             return BenchSpec(
                 run_id=draft.run_id, worktree=revision.worktree, run_dir=ctx.paths.runs / draft.run_id, overlay=OVERLAY_DIR, recipe=recipe,
-                agent=str(agent_select.value), dataset=dataset, jobs=int(jobs.value or 1), agents_per_replica=int(apr.value or 1),
-                task_limit=int(task_limit.value) if task_limit.value else None, profile=str(profile.value or "production"), inference=str(inference.value),
+                agent=str(agent_select.value), dataset=dataset, jobs=1 if router else int(jobs.value or 1), agents_per_replica=int(apr.value or 1),
+                task_limit=int(task_limit.value) if task_limit.value else None, profile=str(profile.value or "production"), inference="openrouter" if router else str(inference.value),
+                upstream=openrouter.origin() if router else "",
                 repeats=int(attempts),
-                model_name=(model_name.value or "").strip() if not session else "", harbor_job=harbor_job,
+                model_name=router_model.value if router else (model_name.value or "").strip() if not session else "", harbor_job=harbor_job,
                 private_s3_root=private_root(ctx.settings),
                 extra=tuple(overrides), pod=draft.spec.pod if draft.spec else "",
                 session=session, preset=base_preset, sha=revision.info.sha,
@@ -678,7 +736,7 @@ def _new_bench_dialog(
                 spec = build_spec()
                 ctx.access.draft(spec.run_id)
                 model_config_changed = False
-                if not spec.pod:
+                if not spec.pod and not spec.openrouter:
                     spec = BenchSpec(**{**spec.__dict__, "pod": await ctx.benches._pod()})
                 ctx.access.draft(spec.run_id)
                 files = setup.config_files if admin and setup and carry_files.value else {}
@@ -706,11 +764,16 @@ def _new_bench_dialog(
                 foreign = {v.model for v in ctx.observer.mlsc.data or [] if not any(o.owns_version(v.version_id, v.application) for o in ctx.store.own_runs().values())}
                 draft.drift = await _overlay_drift(ctx, spec, revision.info.sha)
                 draft.checks = run_checks(
-                    secrets=ctx.benches.secrets(), kube=ctx.kube_status, profile=revision.profile, own_model=spec.session is None, resolved=draft.resolved,
+                    secrets=ctx.benches.secrets(), kube=ctx.kube_status, profile=revision.profile, own_model=not spec.openrouter and spec.session is None, openrouter=spec.openrouter, resolved=draft.resolved,
                     resolve_error=draft.resolve_error, datasets_root=ctx.settings.datasets_root_path(), mappings=mappings, registry_errors=registry_errors,
                     foreign_models=foreign, model_name=spec.effective_model or draft.preview.model, agent=spec.agent, recipe=spec.recipe,
                     dataset=spec.dataset_label, issues=load_issues(), session_status=session_status, overlay_drift=[d.summary for d in draft.drift],
                 )
+                if spec.openrouter and ctx.kube_status.allowed and ctx.kube_status.ready:
+                    permissions = await ctx.kube.can_i(openrouter.permissions())
+                    missing = [key for key, allowed in permissions.items() if not allowed]
+                    draft.checks.append(Check("router_permissions", "Права прокси OpenRouter", "fail" if missing else "ok",
+                                              ", ".join(missing) or "есть"))
                 if draft.resolved is not None:
                     problem = await model_route_problem(
                         spec, draft.resolved, draft.preview, ctx.benches.runner, ctx.settings, session_ready=session_status == "ready",
@@ -803,6 +866,10 @@ def _new_bench_dialog(
                 "стадии: " + stages,
                 f"результаты: {preview.s3}",
             ]
+            if spec.openrouter:
+                lines[:2] = [f"{preview.model} × {spec.dataset_label} × {spec.agent}. Параллельных агентов: {preview.agent_limit}",
+                             f"Запросы задач будут отправлены на {spec.upstream}. Проверка модели и генерации могут расходовать средства."]
+                lines[4] = "Материализация → прокси OpenRouter → сабмит и исполнение → удаление прокси и Secret → замер"
             if preview.job_priority and not spec.session:
                 lines.insert(2, f"приоритет джобы {preview.job_priority}")
             if preview.queue and not spec.session:
@@ -835,7 +902,8 @@ def _new_bench_dialog(
         dataset_select.on_value_change(lambda e: fill_from_registry(e.value))
         for element in (model_select, dataset_select, jobs, apr):
             element.on_value_change(lambda _: refresh_gpu())
-        for element in (model_select, model_name, priority, queue, extra, agent_select, dataset_select,
+        model_select.on_value_change(lambda _: load_on_select())
+        for element in (model_select, router_model, model_name, priority, queue, extra, agent_select, dataset_select,
                         custom_path, custom_benchmark, custom_mapping, jobs, apr, task_limit, repeats, profile, inference, harbor_job_text):
             element.on_value_change(lambda _: mark_model_config_changed())
         carry_files.on_value_change(lambda _: (sync_manual_fields(), mark_model_config_changed()))
@@ -845,11 +913,13 @@ def _new_bench_dialog(
         if local:
             dataset_select.set_value(REGISTRY_DATASET + local.id)
             fill_from_registry(dataset_select.value)
+        if initial is None and model_select.value == "openrouter":
+            ui.timer(0, load_on_select, once=True)
         if initial is not None:
             if not source:
                 preset_select.value = next((key for key, p in personal_by_key.items() if p.name == initial.name), "")
             fill_setup(initial, session_id=source.session_id if source else None, exact=True)
-            if source and model_select.value and agent_select.value and dataset_select.value and profile.value:
+            if source and model_select.value != "openrouter" and model_select.value and agent_select.value and dataset_select.value and profile.value:
                 ui.timer(0, rebuild, once=True)
         refresh_gpu()
     dialog.open()
@@ -1291,7 +1361,7 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
         status.classes(add=color, remove=None if color else "text-negative")
         facts.set_text(" · ".join([
             f"ревизия {run.ref}@{run.sha[:8]}" if run.ref and run.ref != run.sha else f"ревизия {run.sha[:8]}",
-            f"version_id {run.version_id if run.version_id is not None else '—'}" + (f" (сессия {run.session_id})" if run.session_id else ""),
+            "OpenRouter" if run.inference == "openrouter" else f"version_id {run.version_id if run.version_id is not None else '—'}" + (f" (сессия {run.session_id})" if run.session_id else ""),
             f"начат {_when(run.started_at)}",
             f"завершён {_when(run.finished_at)}" if run.finished_at else _duration(run),
             f"requeue {run.requeues}",
@@ -1432,7 +1502,7 @@ def _tasks_section(ctx: AppContext, run: BenchRun, s3_base: str) -> Callable[[],
         confirm_dialog("Повторить неудачные попытки?", [
             f"Прогон {run.id} · последних попыток с FAILED: {len(selected)}.",
             (f"Будет поднята версия MLSC {current.version_id}, резерв {request['gpu']} GPU."
-             if current.own_model else "Будет использована готовая сессия модели."),
+             if current.own_model else "Будет заново создан прокси OpenRouter." if current.inference == "openrouter" else "Будет использована готовая сессия модели."),
             "Результаты новых попыток появятся в том же прогоне. После исполнения замер будет пересчитан.",
         ], lambda: ctx.benches.retry_failed(run.id, selected, access=ctx.access), button="Повторить")
 
@@ -1475,7 +1545,7 @@ def _tasks_section(ctx: AppContext, run: BenchRun, s3_base: str) -> Callable[[],
         failures = len(failed_selection(results))
         if not current.active:
             ctx.store.update_bench(run.id, failed_attempts=failures)
-            retry.set_visibility(bool(failures and current.version_id and ctx.store.request(run.id)))
+            retry.set_visibility(bool(failures and (current.version_id or current.inference == "openrouter") and ctx.store.request(run.id)))
         state["results"] = results
         state["rows"] = _task_rows(tasks, results, now)
         render()
@@ -1610,7 +1680,7 @@ def _stop_dialog(ctx: AppContext, run: BenchRun, after) -> None:
     lines = [
         f"задач идёт {c.get('running', 0)}, в очереди {c.get('queue', '—')}: лимит агентов станет 0, сабмиттер прогона будет убит, активным workflows уйдёт Terminate",
         f"модель: версия {run.version_id} будет погашена (mlsc.stop_llm)" if run.own_model and run.version_id is not None
-        else ("модель сессии не гасится" if run.session_id else "если найдётся созданная этим прогоном версия MLSC, она будет погашена"),
+        else "прокси и Secret OpenRouter будут удалены" if run.inference == "openrouter" else ("модель сессии не гасится" if run.session_id else "если найдётся созданная этим прогоном версия MLSC, она будет погашена"),
         "стадия, если идёт, будет убита",
     ]
     confirm_dialog(f"Остановить прогон {run.id}?", lines, lambda: ctx.benches.stop(run.id, access=ctx.access), after, button="Остановить")
