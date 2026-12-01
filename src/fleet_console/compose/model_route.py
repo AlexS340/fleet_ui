@@ -48,7 +48,7 @@ async def model_route_problem(spec: BenchSpec, resolved: dict, preview: Preview,
     names = f"experiment.model_name={model!r}, mlsc.served_model_name={served!r}"
     if spec.session:
         names += f", модель сессии={spec.session.model!r}"
-    if not isinstance(model, str) or not model.strip() or model != served or model != expected:
+    if not isinstance(model, str) or not model.strip() or (not spec.openrouter and model != served) or model != expected:
         return f"{names}. Ожидалось {expected!r}"
 
     materialize = (resolved.get("system") or {}).get("materialize") or {}
@@ -65,6 +65,17 @@ async def model_route_problem(spec: BenchSpec, resolved: dict, preview: Preview,
         if problem := _source_problem(source, field, spec.worktree, model):
             return f"{problem}. {names}"
 
+    if spec.openrouter:
+        cfg = resolved.get("openrouter") or {}
+        proxy = f"or-px-{spec.proxy_id}"
+        gateway = f"http://{proxy}.vllm-proxy:8000"
+        if (preview.inference != "openrouter" or preview.gateway != gateway or cfg.get("upstream_url") != spec.upstream
+                or (cfg.get("start_proxy") or {}).get("upstream_url") != spec.upstream
+                or cfg.get("state_file") != str(spec.run_dir / "proxy.json") or preview.replicas != 1
+                or preview.agents_per_replica != spec.agents_per_replica or preview.agents_per_replica < 1
+                or "mlsc" in resolved):
+            return "Итоговый маршрут, ресурсы или лимит OpenRouter расходятся с параметрами формы"
+        return ""
     if preview.inference not in {"nginx", "litellm"}:
         return f"Неизвестный маршрут experiment.inference={preview.inference!r}"
     if preview.inference == "nginx":

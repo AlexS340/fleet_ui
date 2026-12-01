@@ -107,27 +107,38 @@ def run_checks(
     dataset: str,
     issues: list[Issue],
     session_status: str | None = None,
+    openrouter: bool = False,
     worktree_clean: bool = True,
     overlay_drift: list[str] | None = None,
 ) -> list[Check]:
     checks: list[Check] = []
-    missing = [n for n in SECRET_NAMES if not secrets.get(n)]
+    names = [("OPENROUTER_TOKEN" if openrouter and n == "MLSC_TOKEN" else n) for n in SECRET_NAMES]
+    missing = [n for n in names if not secrets.get(n)]
     checks.append(
         Check(
-            "secrets", "MLSC_TOKEN и S3-креды", "fail" if missing else "ok",
+            "secrets", f"{names[0]} и S3-креды", "fail" if missing else "ok",
             "нет: " + ", ".join(missing) + " (secrets.env, профиль gcvmfleet в файле ключей S3 или окружение)" if missing else "есть",
         )
     )
+    missing_permissions = kube.missing_permissions
+    if openrouter:
+        missing_permissions = [key for key in missing_permissions if key not in {
+            "get configmaps -n vllm-proxy", "create pods/portforward -n vllm-proxy"}]
     if not kube.allowed:
         checks.append(Check("kube", "Kube context", "fail", kube.error or "context не разрешён"))
     elif not kube.ready:
         checks.append(Check("kube", "Kube context", "fail", kube.error or "API-сервер не отвечает (ssh к бастиону?)"))
-    elif kube.missing_permissions:
-        checks.append(Check("kube", "Kube context", "fail", "нет прав: " + ", ".join(kube.missing_permissions)))
+    elif missing_permissions:
+        checks.append(Check("kube", "Kube context", "fail", "нет прав: " + ", ".join(missing_permissions)))
     else:
         checks.append(Check("kube", "Kube context", "ok", f"{kube.context}, права проверены"))
 
     steps_missing = [s for s in required_steps(own_model) if s not in profile.steps]
+    if openrouter:
+        from fleet_console.fleetref.profile import step_sections
+        required = [s for s in STEPS_COMMON if not s.startswith("mlsc.")]
+        required += ["openrouter." + s for s in ("create_secret", "start_proxy", "check_model", "create_agent_limit", "stop")]
+        steps_missing = sorted(set(required) - set(step_sections(resolved or {})))
     if not profile.compatible:
         checks.append(Check("revision", "Ревизия fleet", "fail", "; ".join(profile.missing) or "несовместима"))
     elif steps_missing:
@@ -204,12 +215,13 @@ def run_checks(
             checks.append(Check("model_name", "served_model_name свободен", "fail", f"{model_name} уже поднят чужим прогоном — задайте суффикс"))
         else:
             checks.append(Check("model_name", "served_model_name свободен", "ok", model_name or "из рецепта"))
-    else:
+    elif not openrouter:
         ok = session_status == "ready"
         checks.append(Check("session", "Сессия модели готова", "ok" if ok else "fail", session_status or "сессия не найдена"))
 
     for issue in issues:
         if not issue.feature and issue.matches(agent, recipe, dataset, profile.harbor_version):
             checks.append(Check(f"issue:{issue.id}", "Известная несовместимость", issue.level if issue.level in {"warn", "fail"} else "warn", issue.message))
-    checks.append(Check("quota", "Свободная квота GPU", "warn", "MLSC API квоту не отдаёт; смотрите занятые GPU в шапке"))
+    if not openrouter:
+        checks.append(Check("quota", "Свободная квота GPU", "warn", "MLSC API квоту не отдаёт; смотрите занятые GPU в шапке"))
     return checks

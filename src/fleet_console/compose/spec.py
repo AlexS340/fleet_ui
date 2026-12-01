@@ -95,6 +95,20 @@ class BenchSpec:
     mlsc_base_url: str = ""
     repeats: int = 1
 
+    upstream: str = ""
+
+    @property
+    def openrouter(self) -> bool:
+        return self.inference == "openrouter"
+
+    @property
+    def proxy_id(self) -> str:
+        return "r" + hashlib.sha256(self.run_id.encode()).hexdigest()[:24]
+
+    @property
+    def result_model(self) -> str:
+        return model_route(self.model_name, self.model_name) if self.openrouter else self.effective_model
+
     # --- пути -------------------------------------------------------------
     @property
     def exp(self) -> Path:
@@ -154,6 +168,8 @@ class BenchSpec:
 
     @property
     def effective_model(self) -> str:
+        if self.openrouter:
+            return self.model_name
         if self.session:
             return self.session.model
         return model_route(self.model_name or self.recipe, self.run_id) if self.isolate_model else self.model_name
@@ -170,8 +186,13 @@ class BenchSpec:
             "# правка действует только в этом прогоне и остаётся в его журнале.",
             "defaults:",
             "  - system: cluster            # стенд: кластер, S3, Polar, определения всех шагов",
-            "  - mlsc/common@mlsc           # общие шаги MLSC: start_llm, check, stop",
-            f"  - mlsc/model: {self.session.recipe if self.session else self.recipe}",
+        ]
+        if self.openrouter:
+            head += ["  - openrouter: common", "  - mode: openrouter"]
+        else:
+            head += ["  - mlsc/common@mlsc           # общие шаги MLSC: start_llm, check, stop",
+                     f"  - mlsc/model: {self.session.recipe if self.session else self.recipe}"]
+        head += [
             "  - harbor/job: default        # скелет JobConfig",
             f"  - harbor/agent: {self.agent}",
         ]
@@ -186,7 +207,7 @@ class BenchSpec:
             "",
             "experiment:",
             "  run_id: ???                  # задаёт сервис: имя каталога прогона",
-            "  model_name: ${mlsc.served_model_name}",
+            ("  model_name: " + json.dumps(self.model_name)) if self.openrouter else "  model_name: ${mlsc.served_model_name}",
             f"  jobs: {self.jobs}" + ("                      # у сессии своё число реплик: сервис переопределяет" if self.session else ""),
             f"  agents_per_replica: {self.agents_per_replica}",
             *([f"  repeats: {self.repeats}"] if self.repeats != 1 else []),
@@ -199,7 +220,7 @@ class BenchSpec:
             f"  task_limit: {self.task_limit if self.task_limit else 'null'}            # null — все задачи датасета",
         ]
         body: dict[str, Any] = {}
-        if self.model_name and not self.session:
+        if not self.openrouter and self.model_name and not self.session:
             body["mlsc"] = {"served_model_name": self.model_name}
         harbor_job = dict(self.harbor_job)
         if isinstance(self.dataset, DatasetRef):
@@ -263,21 +284,30 @@ class BenchSpec:
             f"hydra.searchpath=[file://{self.worktree / CONFIGS_REL},file://{self.overlay}]",
             f"experiment.run_id={self.run_id}",
             f"output_dir={self.out_dir}",
-            f"mlsc.version_id_file={self.version_id_file}",
             f"system.materialize.dataset_registry.directory={self.registry_dir}",
         ]
-        if self.pod:
-            values.append(f"mlsc.pod_name={self.pod}")
-        values.append(f"mlsc.create_job.job.application_name='fleet-console {self.run_id}'")
-        if self.session:
-            values += [f"mlsc.served_model_name={self.session.model}", f"experiment.jobs={self.session.replicas}"]
-        elif self.effective_model:
-            values.append(f"mlsc.served_model_name={self.effective_model}")
+        if self.openrouter:
+            values += [f"openrouter.resource_id={self.proxy_id}", f"openrouter.state_file={self.run_dir / 'proxy.json'}",
+                       f"openrouter.upstream_url={self.upstream}", "openrouter.rewrite_v1=false",
+                       f"system.workflow_builder.model_label={self.result_model}",
+                       f"system.submitter_launch.model_name={self.result_model}",
+                       f"system.pod_upload.model_label={self.result_model}",
+                       "system.s3_base_directory=${system.bucket}/${system.namespace}/" + self.result_model + "/" + self.run_id]
+        else:
+            values.append(f"mlsc.version_id_file={self.version_id_file}")
+            if self.pod:
+                values.append(f"mlsc.pod_name={self.pod}")
+            values.append(f"mlsc.create_job.job.application_name='fleet-console {self.run_id}'")
+            if self.session:
+                values += [f"mlsc.served_model_name={self.session.model}", f"experiment.jobs={self.session.replicas}"]
+            elif self.effective_model:
+                values.append(f"mlsc.served_model_name={self.effective_model}")
+            if self.isolate_model:
+                values.append("experiment.model_name=${mlsc.served_model_name}")
         if self.isolate_model:
-            values += ["experiment.model_name=${mlsc.served_model_name}",
-                       f"system.pending_dir=/manifests/harbor_run/{self.run_id}/pending"]
+            values.append(f"system.pending_dir=/manifests/harbor_run/{self.run_id}/pending")
         if self.private_s3_root:
-            values.append(f"system.s3_base_directory={self.private_s3_root.rstrip('/')}/{self.effective_model}/{self.run_id}")
+            values.append(f"system.s3_base_directory={self.private_s3_root.rstrip('/')}/{self.result_model}/{self.run_id}")
             # Правка вложенного пути в пресете не должна отправлять артефакты в общий бакет.
             for key, suffix in (
                 ("materialize.s3_base_directory", ""), ("task_artifacts_upload.s3_directory", ""),
@@ -292,7 +322,7 @@ class BenchSpec:
                        "system.measure_run.run_uri=${system.s3_base_directory}",
                        f"++system.measure_run.run_id={self.run_id}", f"++system.measure_run.sha={self.sha}",
                        f"++system.measure_run.output_file={self.run_dir / 'measurement.json'}"]
-        if self.mlsc_base_url:
+        if self.mlsc_base_url and not self.openrouter:
             values += [f"++mlsc.{step}.base_url={self.mlsc_base_url}" for step in
                        ("create_job", "start_llm", "stop_llm", "wait_first_litellm_job")]
         return values

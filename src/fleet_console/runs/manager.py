@@ -29,6 +29,8 @@ from fleet_console.compose.local_datasets import LocalDataset
 from fleet_console.compose.model_route import model_route_problem
 from fleet_console.compose.policy import check_gpu, private_root, supports_private_measure
 from fleet_console.compose.task_issues import task_issue_checks
+from fleet_console.connect import openrouter
+from fleet_console.runs import openrouter as proxy
 from fleet_console.connect.gateway import cluster_models, parse_target
 from fleet_console.control.runs import active_workflows
 from fleet_console.fleetref.profile import DUMMY_ENV
@@ -62,6 +64,8 @@ STAGE_STEPS: dict[str, list[str]] = {
     "measure": ["system.measure_run"],
 }
 STAGE_TITLES = {
+    "proxy_start": "Подготовить прокси OpenRouter",
+    "proxy_stop": "Удалить прокси и Secret OpenRouter",
     "preflight": "подготовка: --print-config",
     "materialize": "материализация задач (до GPU)",
     "create_job": "подъём модели: create_job",
@@ -164,6 +168,13 @@ class BenchManager:
         return self.store.bench_stages(run_id)
 
     def plan_of(self, run: BenchRun) -> list[str]:
+        if run.inference == "openrouter":
+            if run.retry_selection:
+                return ["prepare_retry", "proxy_start", "retry_limit", "launch", "execute", "proxy_stop", "measure"]
+            stages = plan(False, self.settings.bench.requeue_rounds)
+            stages.insert(stages.index("upload"), "proxy_start")
+            stages.insert(stages.index("measure"), "proxy_stop")
+            return stages
         if run.retry_selection:
             return (["prepare_retry"] + (["start_llm", "check"] if run.own_model else [])
                     + ["retry_limit", "launch", "execute"] + (["stop_llm"] if run.own_model else []) + ["measure"])
@@ -185,7 +196,7 @@ class BenchManager:
         except OSError as exc:
             raise BenchError(f"нет {path}: каталог прогона удалён?") from exc
         session = self.session_link(run.session_id) if run.session_id else None
-        return replace(BenchSpec.from_json(text, pod=await self._pod(), session=session), mlsc_base_url=self.settings.cluster.mlsc_base_url)
+        return replace(BenchSpec.from_json(text, pod="" if run.inference == "openrouter" else await self._pod(), session=session), mlsc_base_url=self.settings.cluster.mlsc_base_url)
 
     # --- карточка: задачи, логи, S3 -----------------------------------------------
     def aws_env(self) -> dict[str, str]:
@@ -298,10 +309,16 @@ class BenchManager:
     # --- подготовка черновика ------------------------------------------------
     def env_for_fleet(self) -> dict[str, str]:
         env = dict(self.secrets())
+        env.pop("OPENROUTER_TOKEN", None)
         root = self.settings.datasets_root_path()
         if root is not None:
             env["FLEET_DATASETS_ROOT"] = str(root)
         return env
+
+    async def openrouter_models(self) -> list[str]:
+        bastion = self.settings.bastion
+        return await openrouter.models(self.runner, openrouter.origin(), self.secrets().get("OPENROUTER_TOKEN", ""),
+                                       bastion.socks_proxy if bastion.ssh_host else "")
 
     async def print_config(self, spec: BenchSpec, run_id: str | None = None) -> tuple[dict[str, Any] | None, str]:
         """`--print-config` с заглушками секретов: resolved.yaml без токенов; ошибка Hydra — текстом."""
@@ -377,6 +394,11 @@ class BenchManager:
                 raise BenchError("Для прогона нужна сессия того же владельца")
             if session.model != spec.session.model:
                 raise BenchError(f"Модель сессии {session.model!r} расходится с моделью черновика {spec.session.model!r}")
+        if spec.openrouter:
+            if spec.session or spec.jobs != 1 or spec.upstream != openrouter.origin():
+                raise BenchError("Некорректные параметры источника OpenRouter")
+            if spec.model_name not in await self.openrouter_models():
+                raise BenchError("Модель исчезла из каталога OpenRouter. Обновите список")
         try:
             root = private_root(self.settings)
         except ValueError as exc:
@@ -440,16 +462,20 @@ class BenchManager:
 
     async def _validate_resolved(self, spec: BenchSpec, resolved: dict, preview: Preview) -> None:
         system = resolved.get("system") or {}
+        if not spec.openrouter and ("openrouter" in resolved or preview.inference == "openrouter"):
+            raise BenchError("Источник модели изменился в итоговом конфиге")
+        if spec.openrouter and (spec.upstream != openrouter.origin() or not self.secrets().get("OPENROUTER_TOKEN")):
+            raise BenchError("Проверьте шлюз и OPENROUTER_TOKEN сервиса")
         if preview.run_id != spec.run_id:
             raise BenchError("Итоговый конфиг меняет ID прогона")
         if problem := await model_route_problem(spec, resolved, preview, self.runner, self.settings, session_ready=True):
             raise BenchError(problem)
-        if not spec.session and (problem := job_priority_problem(preview.queue, preview.job_priority)):
+        if not spec.openrouter and not spec.session and (problem := job_priority_problem(preview.queue, preview.job_priority)):
             raise BenchError(problem)
         if spec.read_only_measure and (system.get("measure_run") or {}).get("read_only") is not True:
             raise BenchError("Итоговый конфиг не подтверждает приватный замер read_only")
         if spec.private_s3_root:
-            expected = f"{spec.private_s3_root}/{spec.effective_model}/{spec.run_id}"
+            expected = f"{spec.private_s3_root}/{spec.result_model}/{spec.run_id}"
             if preview.s3 != expected:
                 raise BenchError("Итоговый конфиг меняет закрытый путь результатов")
             # Нельзя объявить приватным префикс в общем бакете результатов Fleet.
@@ -489,7 +515,7 @@ class BenchManager:
     async def retry_failed(self, run_id: str, selection: dict[str, int], *, access: Access | None = None) -> None:
         async with self._actions.setdefault(run_id, asyncio.Lock()):
             run = access.run(run_id) if access else self.get(run_id)
-            if run.active or not selection or run.version_id is None:
+            if run.active or not selection or (run.version_id is None and run.inference != "openrouter"):
                 raise BenchError("Для повтора нужен завершённый прогон с неудачными попытками")
             if access and run.session_id:
                 access.session(run.session_id)
@@ -505,8 +531,11 @@ class BenchManager:
         if sub is None or sub.alive or await active_workflows(self.runner, self.settings.namespace, run.id):
             raise BenchError("Нужен остановленный сабмиттер без активных workflows и сохранённые манифесты")
         spec = await self.spec_of(run)
-        configuration = await self._configuration()
-        if run.own_model:
+        configuration = {} if spec.openrouter else await self._configuration()
+        if spec.openrouter:
+            if proxy.owner(spec).alive() or await proxy.resources(self.runner, spec):
+                raise BenchError("Предыдущий прокси ещё активен")
+        elif run.own_model:
             version = mlsc.created_version(configuration, run.id, run.version_id)
             if spec.read_version_id() != version or not mlsc.is_stopped(configuration, version):
                 raise BenchError("MLSC не подтвердил остановку исходной версии модели")
@@ -519,6 +548,10 @@ class BenchManager:
         return results
 
     async def _restore_retry_limit(self, run: BenchRun, spec: BenchSpec) -> None:
+        if spec.openrouter:
+            await self.agent_limit(run.id, spec.agents_per_replica)
+            self.store.update_bench(run.id, agent_limit=spec.agents_per_replica)
+            return
         _, live = mlsc.replica_counts(await self._configuration(), run.version_id)
         if not live:
             raise BenchError("Модель недоступна: MLSC показывает 0 реплик")
@@ -559,6 +592,8 @@ class BenchManager:
         if not run.stage:
             raise BenchError("стадия неизвестна")
         spec = await self.spec_of(run)
+        if spec.openrouter:
+            await self._reconcile_model(run, spec, run.stage)
         request = self.store.request(run_id)
         if request and request["state"] == "released":
             self.store.requeue_request(run_id)
@@ -628,6 +663,11 @@ class BenchManager:
                 elif not mlsc.is_stopped(await self._configuration(), run.version_id):
                     failed.append(f"Версия MLSC {run.version_id} ещё активна; резерв GPU сохранён")
             except Exception as exc:
+                failed.append(str(exc))
+        if spec.openrouter:
+            try:
+                await proxy.stop(self.runner, spec)
+            except (OSError, ValueError, RuntimeError) as exc:
                 failed.append(str(exc))
         status = "stopping" if failed else "stopped"
         self.store.update_bench(run_id, status=status, stage="", finished_at=None if failed else _iso(self.clock()), error="; ".join(failed),
@@ -765,6 +805,8 @@ class BenchManager:
                             self.store.adopt_run(run_id, version_id, model=run.model, note="запущен сервисом", owner_id=run.owner_id)
                     if version_id is not None and not mlsc.is_stopped(configuration, version_id):
                         remaining.append(f"версия MLSC {version_id} ещё активна")
+                if run.inference == "openrouter":
+                    await proxy.stop(self.runner, await self.spec_of(run))
                 if remaining:
                     self.store.update_bench(run_id, error="Остановка прервана: " + ", ".join(remaining))
                     return
@@ -787,7 +829,7 @@ class BenchManager:
             return
         now = self.clock()
         for run in self.runs(active_only=True):
-            if run.status != "attention" or not run.holds_gpu or not run.attention_at:
+            if run.status != "attention" or not (run.holds_gpu or run.inference == "openrouter") or not run.attention_at:
                 continue
             if now >= datetime.fromisoformat(run.attention_at) + timedelta(minutes=minutes):
                 await self.stop(run.id, reason=f"без ответа {minutes} мин — автогашение")
@@ -903,6 +945,8 @@ class BenchManager:
             version_id = self.get(run_id).version_id
             if version_id is None or not mlsc.is_stopped(await self._configuration(), version_id):
                 raise BenchError("MLSC ещё не подтвердил освобождение GPU")
+        if ok and stage == "upload" and spec.openrouter:
+            self.store.update_bench(run_id, agent_limit=spec.agents_per_replica)
         if ok and stage == "measure":
             await self.save_measurement(run_id)
         if not ok:
@@ -918,6 +962,10 @@ class BenchManager:
         return bool(matches) and int(matches[-1][0]) > 0
 
     async def _reconcile_model(self, run: BenchRun, spec: BenchSpec, stage: str) -> None:
+        if spec.openrouter:
+            if stage in {"upload", "launch", "execute", "requeue", "retry_limit"} and not proxy.owner(spec).alive():
+                raise BenchError("Процесс OpenRouter завершился. Остановите прогон для очистки")
+            return
         if stage in (*BEFORE_GPU, "prepare_retry", "create_job", "measure"):
             return
         version_id = spec.session.version_id if spec.session else run.version_id
@@ -935,6 +983,7 @@ class BenchManager:
 
     def _fail(self, run_id: str, stage: str, spec: BenchSpec, detail: str = "") -> None:
         tail = detail or _log_tail(spec.logs_dir / f"{stage}.log") or self.get(run_id).error  # у execute лога нет: причина в журнале
+        tail = scrub(tail, self.secrets().values())
         error = f"стадия {stage} не удалась" + (f": {tail}" if tail else "")
         if stage in (*BEFORE_GPU, "prepare_retry"):
             self.store.update_bench(run_id, status="failed", error=error, finished_at=_iso(self.clock()))
@@ -957,11 +1006,29 @@ class BenchManager:
             spec.version_id_file.write_text(str(version_id))
             self.store.event("bench_reconcile", run_id, "ok", f"найдена версия {version_id}; create_job пропущен")
             return True
+        if spec.openrouter and stage in {"proxy_start", "proxy_stop"}:
+            steps = proxy.OWNER_STEPS if stage == "proxy_start" else ["openrouter.stop"]
+            sid = self.store.start_bench_stage(run_id, stage, shlex.join(proxy.owner_argv(spec, steps)), str(proxy.owner(spec).log))
+            try:
+                if stage == "proxy_start":
+                    await proxy.start(self.runner, spec, self.secrets().get("OPENROUTER_TOKEN", ""))
+                else:
+                    await proxy.stop(self.runner, spec)
+            except Exception:
+                self.store.finish_bench_stage(sid, 1)
+                raise
+            self.store.finish_bench_stage(sid, 0)
+            return True
         env = self.env_for_fleet()
+        if spec.openrouter:
+            env["OPENROUTER_TOKEN"] = "unused"
         if stage == "measure" and spec.read_only_measure:
             env["PYTHONPATH"] = str(spec.run_dir)
             (spec.run_dir / "measurement.json").unlink(missing_ok=True)
-        argv = spec.argv(STAGE_STEPS[stage])
+        steps = STAGE_STEPS[stage]
+        if spec.openrouter and stage == "upload":
+            steps = ["openrouter.create_agent_limit", *steps[1:]]
+        argv = spec.argv(steps)
         files = StageFiles.for_stage(spec.logs_dir, stage)
         files.clear()
         names = ", ".join(sorted(env)) or "—"
@@ -988,9 +1055,10 @@ class BenchManager:
         stale = obs.runs.at is None or (datetime.now(timezone.utc) - obs.runs.at).total_seconds() > self.settings.bench.poll_seconds
         # Даже свежий общий снимок мог быть снят до upload/launch этого прогона.
         missing = not any(s.run_id == run_id for s in obs.submitter.data or [])
-        if fresh or stale or missing or any(src.error for src in (obs.runs, obs.submitter, obs.mlsc)):
+        sources = (obs.runs, obs.submitter) if spec.openrouter else (obs.runs, obs.submitter, obs.mlsc)
+        if fresh or stale or missing or any(src.error for src in sources):
             await obs.refresh()
-        for source in (obs.runs, obs.submitter, obs.mlsc):
+        for source in sources:
             if source.error or source.data is None:
                 raise BenchError("Не удалось получить свежий статус прогона: " + (source.error or "нет данных"))
         argo = next((r for r in obs.runs.data or [] if r.run_name == run_id), None)
@@ -1046,6 +1114,8 @@ class BenchManager:
                     continue
                 poll_errors = 0
                 fresh = False
+                if spec.openrouter and not proxy.owner(spec).alive():
+                    raise BenchError("Процесс прокси OpenRouter завершился во время исполнения")
                 argo, sub, version = snap["argo"], snap["sub"], snap["version"]
                 live = version.current if version is not None else None
                 if live == 0 and (sub and sub.alive or argo and argo.active):

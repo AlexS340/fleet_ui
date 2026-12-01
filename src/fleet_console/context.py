@@ -373,7 +373,7 @@ def build_context(home: Path | None = None) -> AppContext:
     )
     ctx = AppContext(settings, paths, store, kube, manager, supervisor, observer, guard=guard, sessions=sessions)
     ctx.benches = BenchManager(
-        store, runner, paths, settings, secrets=lambda: secrets_env(paths, (*SECRET_NAMES, *aws_secret_names(settings.s3_read_profile))),
+        store, runner, paths, settings, secrets=lambda: secrets_env(paths, (*SECRET_NAMES, "OPENROUTER_TOKEN", *aws_secret_names(settings.s3_read_profile))),
         mlsc_pod=observer.mlsc_pod, observer=observer,
         sessions=sessions, agent_limit=ctx.set_agent_limit, stop_tasks=lambda run_id: ctx.stop_own_run(run_id),
     )

@@ -205,6 +205,7 @@ def _merged_env(extra: Mapping[str, str] | None) -> dict[str, str]:
     """Окружение дочерней команды: без VIRTUAL_ENV (сервис сам живёт в venv uv, дочернему uv это мешает) и без цветов."""
     env = dict(os.environ)
     env.pop("VIRTUAL_ENV", None)
+    env.pop("OPENROUTER_TOKEN", None)
     env.setdefault("NO_COLOR", "1")
     if extra:
         env.update(extra)

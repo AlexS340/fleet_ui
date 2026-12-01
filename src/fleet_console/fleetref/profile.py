@@ -18,6 +18,7 @@ REQUIRED_GROUPS = ("mlsc/model", "harbor/agent", "harbor/dataset")
 # --print-config делает resolve=True: без этих переменных oc.env падает.
 DUMMY_ENV = {
     "FLEET_DATASETS_ROOT": "/nonexistent/fleet-console-datasets",
+    "OPENROUTER_TOKEN": "fleet-console-dummy",
     "MLSC_TOKEN": "fleet-console-dummy",
     "AWS_ACCESS_KEY_ID_gcvmfleet": "fleet-console-dummy",
     "AWS_SECRET_ACCESS_KEY_gcvmfleet": "fleet-console-dummy",
