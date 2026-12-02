@@ -15,6 +15,7 @@ from fleet_console.models import SessionManager
 from fleet_console.observe import ClusterObserver
 from fleet_console.runner import FakeRunner, Result, StageFiles
 from fleet_console.runs import BenchError, BenchManager, plan, position
+from fleet_console.runs import manager as bench_manager
 from fleet_console.settings import Paths, Settings
 from fleet_console.store import Session, Store
 
@@ -227,6 +228,56 @@ async def test_bench_runs_all_stages_on_own_model(h: Harness) -> None:
     assert run.counters["submitter_alive"] is False and run.counters["completed"] == 7 and run.agent_limit is None  # версии 1234 в MLSC-фейке нет: лимит не трогали
     actions = [e.action for e in h.store.events()]
     assert actions[0] == "bench_done" and "bench_start" in actions and h.runner.calls[-1][0][0] == "osascript"
+
+
+async def test_stop_waits_for_replica_and_recovers_from_a_poll_error(h: Harness) -> None:
+    h.submitter = "done"
+    h.still_running = True
+    polls = 0
+
+    async def change_state(_):
+        nonlocal polls
+        polls += 1
+        assert h.mgr.get("run-x").stage == "stop_llm"
+        assert h.store.request("run-x")["state"] == "reserved"
+        assert "measure" not in h.stages
+        if polls == 1:
+            del h.configuration["application_version_states"]
+        else:
+            h.configuration["application_version_states"] = {}
+
+    h.mgr.sleep = change_state
+    run = await h.start()
+    assert polls == 2 and run.status == "done"
+    assert h.stages.count("stop_llm") == h.stages.count("measure") == 1
+    assert h.store.request(run.id)["state"] == "released"
+
+
+async def test_stop_confirmation_timeout_then_resume_without_resending_stop(h: Harness, monkeypatch) -> None:
+    h.submitter = "done"
+    h.still_running = True
+    monkeypatch.setattr(bench_manager, "STOP_CONFIRM_TIMEOUT_SECONDS", 0.1)
+    h.mgr.sleep = asyncio.sleep
+    run = await h.start()
+    assert run.status == "attention" and run.stage == "stop_llm"
+    assert f"версии {run.version_id}" in run.error and "planned=0, current=1" in run.error
+    assert h.store.request(run.id)["state"] == "reserved" and "measure" not in h.stages
+
+    del h.configuration["application_version_states"][str(run.version_id)]
+    await h.mgr.resume()
+    await h.mgr.tasks[run.id]
+    assert h.mgr.get(run.id).status == "done" and h.store.measurement(run.id)
+    assert h.stages.count("stop_llm") == h.stages.count("measure") == 1
+    assert h.store.request(run.id)["state"] == "released"
+
+
+async def test_resume_leaves_failed_stop_command_for_operator(h: Harness) -> None:
+    h.submitter = "done"
+    h.fail = {"stop_llm"}
+    run = await h.start()
+    await h.mgr.resume()
+    assert h.mgr.get(run.id).status == "attention" and run.stage == "stop_llm"
+    assert h.stages.count("stop_llm") == 1 and "measure" not in h.stages
 
 
 async def test_execute_loop_waits_for_queue_and_active_workflows(h: Harness) -> None:

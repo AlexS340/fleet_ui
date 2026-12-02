@@ -50,6 +50,8 @@ from fleet_console.store.openrouter_keys import OpenRouterKeys
 Clock = Callable[[], datetime]
 PodFinder = Callable[[], Awaitable[str]]
 Sleeper = Callable[[float], Awaitable[None]]
+STOP_CONFIRM_TIMEOUT_SECONDS = 180
+STOP_CONFIRM_POLL_SECONDS = 5
 
 STAGE_STEPS: dict[str, list[str]] = {
     "preflight": [],
@@ -708,25 +710,33 @@ class BenchManager:
         for run in self.runs(active_only=True):
             if run.status == "stopping":
                 await self._reconcile_stop(run.id)
-            elif run.status == "running":
+            elif run.status == "running" or (run.status == "attention" and run.stage == "stop_llm"):
                 await self._resume_run(run.id)
 
     async def _resume_run(self, run_id: str) -> None:
         async with self._actions.setdefault(run_id, asyncio.Lock()):
             run = self.get(run_id)
-            if run.status != "running" or ((task := self.tasks.get(run_id)) and not task.done()):
+            if (task := self.tasks.get(run_id)) and not task.done():
+                return
+            history = self.stages(run_id) if run.stage == "stop_llm" else []
+            stop_command_finished = bool(history and history[-1].stage == "stop_llm" and history[-1].returncode == 0)
+            if run.status != "running" and not (run.status == "attention" and stop_command_finished):
                 return
             try:
                 spec = await self.spec_of(run)
                 stages = self.plan_of(run)
                 open_stage = self.store.open_bench_stage(run_id)
                 stage = open_stage.stage if open_stage else run.stage or "preflight"
-                index = position(stages, stage, run.requeues)
+                index = stages.index("stop_llm") if stop_command_finished else position(stages, stage, run.requeues)
             except Exception as exc:
                 if run.stage in BEFORE_GPU:
                     self.store.update_bench(run.id, status="failed", stage="", error=str(exc))
                 else:
                     self._attention(run.id, str(exc))
+                return
+            if stop_command_finished:
+                self.store.update_bench(run_id, status="running", error="", attention_at=None)
+                self._launch(run_id, spec, index, stop_command_finished=True)
                 return
             if open_stage is None:
                 self._launch(run.id, spec, index, interrupted=bool(run.stage))
@@ -843,17 +853,23 @@ class BenchManager:
 
     # --- внутреннее ------------------------------------------------------------
     def _launch(self, run_id: str, spec: BenchSpec, index: int, attach_to: tuple[int, StageFiles] | None = None,
-                *, interrupted: bool = False) -> None:
+                *, interrupted: bool = False, stop_command_finished: bool = False) -> None:
         if run_id in self.tasks and not self.tasks[run_id].done():
             return
-        self.tasks[run_id] = asyncio.create_task(self._drive(run_id, spec, index, attach_to, interrupted), name=f"bench-{run_id}")
+        self.tasks[run_id] = asyncio.create_task(
+            self._drive(run_id, spec, index, attach_to, interrupted, stop_command_finished=stop_command_finished),
+            name=f"bench-{run_id}",
+        )
 
     async def _drive(self, run_id: str, spec: BenchSpec, index: int, attach_to: tuple[int, StageFiles] | None,
-                     interrupted: bool) -> None:
+                     interrupted: bool, *, stop_command_finished: bool = False) -> None:
         run = self.get(run_id)
         stages = self.plan_of(run)
         try:
-            if attach_to is not None:
+            if stop_command_finished:
+                await self._wait_for_gpu_release(run_id)
+                index += 1
+            elif attach_to is not None:
                 stage_id, files = attach_to
                 stage = stages[index]
                 self.store.update_bench(run_id, stage=stage, status="running")
@@ -949,9 +965,7 @@ class BenchManager:
             next_index = position(stages, "requeue", run.requeues) + (3 if skip_requeue else 1)
             self.store.update_bench(run_id, requeues=run.requeues + 1, stage=stages[next_index])
         if ok and stage == "stop_llm":
-            version_id = self.get(run_id).version_id
-            if version_id is None or not mlsc.is_stopped(await self._configuration(), version_id):
-                raise BenchError("MLSC ещё не подтвердил освобождение GPU")
+            await self._wait_for_gpu_release(run_id)
         if ok and stage == "upload" and spec.openrouter:
             self.store.update_bench(run_id, agent_limit=spec.agents_per_replica)
         if ok and stage == "measure":
@@ -959,6 +973,30 @@ class BenchManager:
         if not ok:
             self._fail(run_id, stage, spec)
         return ok
+
+    async def _wait_for_gpu_release(self, run_id: str) -> None:
+        version_id = self.get(run_id).version_id
+        if version_id is None:
+            raise BenchError("В журнале нет версии MLSC для проверки освобождения GPU")
+        counts = None
+        read_error = ""
+        try:
+            async with asyncio.timeout(STOP_CONFIRM_TIMEOUT_SECONDS):
+                while True:
+                    try:
+                        counts = mlsc.replica_counts(await self._configuration(), version_id)
+                        if counts == (0, 0):
+                            return
+                        read_error = ""
+                    except (RuntimeError, OSError, ValueError) as exc:
+                        read_error = str(exc)
+                    await self.sleep(STOP_CONFIRM_POLL_SECONDS)
+        except TimeoutError:
+            detail = f"planned={counts[0]}, current={counts[1]}" if counts is not None else "счётчики недоступны"
+            if read_error:
+                detail += f". Последняя ошибка опроса: {read_error}"
+            raise BenchError(f"MLSC не подтвердил освобождение GPU для версии {version_id} "
+                             f"за {STOP_CONFIRM_TIMEOUT_SECONDS} с: {detail}") from None
 
     def _requeued(self, spec: BenchSpec) -> bool:
         try:
