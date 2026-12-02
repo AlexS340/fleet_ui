@@ -16,7 +16,7 @@ import shutil
 from typing import Any
 from uuid import uuid4
 
-from nicegui import ui
+from nicegui import events, ui
 import yaml
 
 from fleet_console.auth import AccessDenied
@@ -50,6 +50,7 @@ from fleet_console.compose.provenance import Candidate, build_index, layers, loo
 from fleet_console.compose.registry import Mapping, bench_slug, group_tasks_roots, list_mappings, registry_choices
 from fleet_console.compose.task_resources import task_resources
 from fleet_console.compose.reuse import config_path, preset_from_run
+from fleet_console.compose.sources import defaults_of
 from fleet_console.context import AppContext
 from fleet_console.fleetref.manager import PrepareError, ReadyRevision
 from fleet_console.fleetref.profile import CONFIGS_REL, list_groups
@@ -469,6 +470,23 @@ def _new_bench_dialog(
         refresh_note.set_visibility(False)
         with ui.row().classes("gap-2 items-center"):
             preview_button = ui.button("Превью и preflight", on_click=lambda: rebuild()).props("unelevated no-caps")
+            if admin:
+                file_input = ui.element("input").props('type=file accept=".yaml,.yml"').classes("hidden")
+                file_input.on("change", lambda e: load_experiment(e), js_handler="""async event => {
+                    const file = event.target.files[0];
+                    event.target.value = '';
+                    if (!file) return;
+                    if (file.size > 256 * 1024) return emit({error: 'Файл превышает 256 КиБ'});
+                    try {
+                        const text = new TextDecoder('utf-8', {fatal: true}).decode(await file.arrayBuffer());
+                        emit({name: file.name, text});
+                    } catch {
+                        emit({error: 'Не удалось прочитать YAML в кодировке UTF-8'});
+                    }
+                }""").mark("experiment-file")
+                upload_button = ui.button("Загрузить exp.yaml", icon="upload_file").props("flat no-caps")
+                upload_button.on("click", js_handler=f"() => document.getElementById('c{file_input.id}').click()")
+                upload_button.tooltip("Выберите параметры прогона и откройте YAML эксперимента на компьютере")
             start_button = ui.button("Запустить", on_click=lambda: ask()).props("unelevated no-caps color=positive").mark("start-bench")
             start_button.disable()
             ui.button("Отмена", on_click=dialog.close).props("flat no-caps")
@@ -751,12 +769,74 @@ def _new_bench_dialog(
                                 "uploaded_at": item.uploaded_at, "digest": item.digest} if item else {},
             )
 
-        async def rebuild() -> None:
+        async def load_experiment(event: events.GenericEventArguments) -> None:
+            ctx.access.require_admin()
+            if not dialog.value or not preview_button.enabled:
+                return
+            data = event.args
+            if not isinstance(data, dict):
+                return
+            if data.get("error"):
+                ui.notify(data["error"], type="negative")
+                return
+            name, content = data.get("name"), data.get("text")
+            if not isinstance(name, str) or Path(name).suffix.lower() not in {".yaml", ".yml"}:
+                ui.notify("Выберите файл .yaml или .yml", type="negative")
+                return
+            if not isinstance(content, str) or len(content.encode("utf-8")) > 256 * 1024:
+                ui.notify("Допустимый размер файла — до 256 КиБ", type="negative")
+                return
+            try:
+                document = yaml.safe_load(content)
+            except yaml.YAMLError as exc:
+                ui.notify(f"Ошибка YAML в {name}: {getattr(exc, 'problem', None) or exc}", type="negative")
+                return
+            if not isinstance(document, dict) or not isinstance(document.get("defaults"), list):
+                ui.notify("Выберите YAML эксперимента Fleet со списком defaults", type="negative")
+                return
+            members = dict(defaults_of(content))
+            if ("openrouter" in members or members.get("mode") == "openrouter") and model_select.value != "openrouter":
+                ui.notify("Сначала выберите OpenRouter и модель для этого эксперимента", type="negative")
+                return
+            if "mlsc/model" in members and (model_select.value == "openrouter" or
+                    is_session() and ctx.access.session(model_select.value[len(SESSION_PREFIX):]).recipe != members["mlsc/model"]):
+                ui.notify("Выберите источник модели, соответствующий mlsc/model в файле", type="negative")
+                return
+            choices = [(agent_select, "harbor/agent"), (dataset_select, "harbor/dataset"), (profile, "execution")]
+            if not is_session() and model_select.value != "openrouter":
+                choices.append((model_select, "mlsc/model"))
+            selected = []
+            for field, group in choices:
+                if group in members:
+                    value = OWN_MODEL_PREFIX + members[group] if group == "mlsc/model" else members[group]
+                    if value not in field.options:
+                        ui.notify(f"В выбранной ревизии нет {group}/{members[group]}", type="negative")
+                        return
+                    selected.append((field, value))
+            for field, value in selected:
+                field.set_value(value)
+            experiment = document.get("experiment")
+            if isinstance(experiment, dict):
+                for field, key in ((jobs, "jobs"), (apr, "agents_per_replica"), (repeats, "repeats")):
+                    if type(experiment.get(key)) is int and experiment[key] > 0 and not (field is jobs and is_session()):
+                        field.set_value(experiment[key])
+                if experiment.get("inference") in ("litellm", "nginx"):
+                    inference.set_value(experiment["inference"])
+            execution = document.get("execution")
+            if isinstance(execution, dict) and "task_limit" in execution:
+                limit = execution["task_limit"]
+                if limit is None or type(limit) is int and limit > 0:
+                    task_limit.set_value(limit)
+            await rebuild(uploaded_exp=(name, content))
+
+        async def rebuild(*, uploaded_exp: tuple[str, str] | None = None) -> None:
             """Черновик: exp.yaml → реестр → --print-config → превью и preflight."""
             nonlocal model_config_changed
             busy.set_visibility(True)
             preview_button.disable()
             start_button.disable()
+            if admin:
+                upload_button.disable()
             try:
                 spec = build_spec()
                 ctx.access.draft(spec.run_id)
@@ -777,6 +857,13 @@ def _new_bench_dialog(
                     path.write_text(content, encoding="utf-8")
                 applied_files.clear()
                 applied_files.update(files)
+                if uploaded_exp is not None:
+                    ctx.access.require_admin()
+                    name, content = uploaded_exp
+                    spec.exp.write_text(content, encoding="utf-8")
+                    draft.manual = True
+                    draft.resolved = None
+                    ui.notify(f"Загружен {name}")
                 spec.write(force=not draft.manual and "exp.yaml" not in files)
                 draft.spec = spec
                 mappings, registry_errors = build_registry(spec.worktree, spec.overlay, spec.run_dir, include=visible_mapping)
@@ -824,6 +911,8 @@ def _new_bench_dialog(
             finally:
                 busy.set_visibility(False)
                 preview_button.enable()
+                if admin:
+                    upload_button.enable()
             config_button.enable()
             if draft.manual:
                 repeats.disable()

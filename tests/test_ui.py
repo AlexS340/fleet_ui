@@ -529,6 +529,31 @@ async def test_bench_on_existing_session_ignores_selected_priority(user: User) -
     assert "сессия ready-model" in preview["Модель"] and "Приоритет джобы" not in preview
 
 
+async def test_upload_experiment_from_run_form(user: User) -> None:
+    ctx = fakes.CTX
+    revision = await ctx.manager.prepare("master")
+    await user.open("/runs")
+    user.find("Запустить бенч").click()
+    await user.should_see("Загрузить exp.yaml")
+    file = user.find(marker="experiment-file")
+    text = BenchSpec("example", revision.worktree, ctx.paths.runs / "example", OVERLAY_DIR,
+                     "glm", "terminus2", "cowork", jobs=2, agents_per_replica=3, repeats=4).exp_text()
+    file.trigger("change", {"name": "local.yml", "text": text})
+    await user.should_see("Загружен local.yml")
+    await user.should_see("Что и где будет запущено")
+    directory, = ctx.paths.runs.iterdir()
+    assert (directory / "exp.yaml").read_text() == text
+    spec = BenchSpec.from_json((directory / "spec.json").read_text())
+    assert (spec.jobs, spec.agents_per_replica, spec.repeats) == (2, 3, 4)
+    assert not ctx.store.benches()
+    file.trigger("change", {"name": "bad.yaml", "text": "experiment: ["})
+    await user.should_see("Ошибка YAML в bad.yaml")
+    assert (directory / "exp.yaml").read_text() == text
+    user.find("Превью и preflight").click()
+    await user.should_see("ручные правки: exp.yaml")
+    assert (directory / "exp.yaml").read_text() == text
+
+
 async def test_benches_page_full_config_and_manual_edit(user: User) -> None:
     from fleet_console.connect.kube import KubeStatus
 

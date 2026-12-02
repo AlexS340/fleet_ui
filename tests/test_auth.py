@@ -181,6 +181,7 @@ async def test_user_can_prepare_revision_for_own_launches(user: User) -> None:
     await user.open("/runs")
     user.find("Запустить бенч").click()
     await user.should_see("ревизия " + fakes.SHA_FEAT[:8])
+    await user.should_not_see("Загрузить exp.yaml")
     await user.open("/models")
     user.find("Поднять модель").click()
     await user.should_see("ревизия " + fakes.SHA_FEAT[:8])
