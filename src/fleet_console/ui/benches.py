@@ -421,7 +421,7 @@ def _new_bench_dialog(
         if "common" in revision.profile.groups.get("openrouter", []) and "openrouter" in revision.profile.groups.get("mode", []):
             model_options["openrouter"] = "OpenRouter"
         oracle = ui.checkbox("Оракл-прогон").mark("oracle-run")
-        judge = ui.input("Модель-судья LiteLLM (пусто — без судьи)").classes("w-full").mark("oracle-judge")
+        judge = ui.input("Модель-судья LiteLLM", placeholder="Без судьи").props("stack-label").classes("w-full").mark("oracle-judge")
         with ui.row().classes("w-full gap-3 flex-wrap items-end") as model_fields:
             model_select = ui.select(model_options, value=next(iter(model_options), None), label="Модель", with_input=True).classes("flex-1 min-w-[18rem]")
             model_name = ui.input("Имя модели (уникальный суффикс добавится автоматически)").classes("flex-1 min-w-[14rem]")
