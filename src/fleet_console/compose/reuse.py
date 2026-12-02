@@ -1,5 +1,7 @@
 """Настройки запуска, переносимые из истории в новую форму."""
 
+from dataclasses import replace
+import json
 import re
 from pathlib import Path
 
@@ -41,6 +43,47 @@ def imported_judge(document: dict, dataset: dict) -> str:
     if model == "${experiment.model_name}":
         model = (document.get("experiment") or {}).get("model_name")
     return model if isinstance(model, str) and "${" not in model else ""
+
+
+def _with_overrides(spec: BenchSpec, edits: dict[str, str]) -> BenchSpec:
+    keys = {key.lstrip("+") for key in edits}
+    extra = [o for o in spec.extra if o.partition("=")[0].lstrip("+") not in keys]
+    return replace(spec, extra=tuple(extra + [f"{k}={v}" for k, v in edits.items()]))
+
+
+def imported_overrides(spec: BenchSpec, original: Preset) -> BenchSpec:
+    """Поля, изменённые после импорта, перекрывают исходный YAML во всех стадиях Fleet."""
+    edits = {}
+    for key, current, previous in (
+        ("++execution.task_limit", spec.task_limit, original.execution.task_limit),
+        ("++experiment.jobs", spec.jobs, original.resources.jobs),
+        ("++experiment.agents_per_replica", spec.agents_per_replica, original.resources.agents_per_replica),
+        ("++experiment.repeats", spec.repeats, original.execution.repeats),
+        ("++experiment.inference", spec.inference, original.inference),
+        ("execution", spec.profile, original.execution.profile),
+        ("harbor/agent", spec.agent, original.agent),
+    ):
+        if current != previous:
+            edits[key] = "null" if current is None else str(current)
+    if spec.repeats != original.execution.repeats:
+        edits["++system.materialize.repeats"] = "${experiment.repeats}"
+    if spec.uses_mlsc and spec.recipe != original.model:
+        edits["mlsc/model"] = spec.recipe
+    if isinstance(spec.dataset, str) and spec.dataset != original.dataset:
+        edits["harbor/dataset"] = spec.dataset
+    if spec.openrouter and spec.model_name != original.model_name:
+        edits["++experiment.model_name"] = json.dumps(spec.model_name)
+    return _with_overrides(spec, edits)
+
+
+def limit_overrides(spec: BenchSpec, resolved: dict) -> BenchSpec:
+    """У датасетов с явным n_tasks привязать число задач к лимиту формы."""
+    edits = {}
+    datasets = (resolved.get("harbor_job") or {}).get("datasets") or []
+    for index, dataset in enumerate(datasets):
+        if dataset.get("n_tasks") != spec.task_limit:
+            edits[f"++harbor_job.datasets.{index}.n_tasks"] = "${execution.task_limit}"
+    return _with_overrides(spec, edits)
 
 
 def preset_from_run(spec: BenchSpec, directory: Path, *, name: str, sha: str) -> Preset:

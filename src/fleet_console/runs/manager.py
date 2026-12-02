@@ -370,7 +370,7 @@ class BenchManager:
                 args.extend([spec.model_name, cluster_base_url(self.settings.cluster.litellm_gateway)])
             result = await self.runner.run(
                 args,
-                cwd=spec.worktree, env=DUMMY_ENV, timeout=300, stdin=json.dumps(materialize),
+                cwd=spec.worktree, env=DUMMY_ENV, timeout=300, stdin=json.dumps({"materialize": materialize, "task_limit": spec.task_limit}),
             )
             if not result.ok:
                 raise ValueError((result.stderr or result.stdout).strip() or f"код {result.returncode}")

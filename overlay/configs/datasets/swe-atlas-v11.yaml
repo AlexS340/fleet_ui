@@ -1,0 +1,5 @@
+benchmark: swe-atlas-v11
+source:
+  tasks_root: swe-atlas-v11/tasks
+runtime:
+  task_s3_base: swe-atlas-v11/tasks

@@ -266,13 +266,18 @@ def fake_fleet(argv: tuple[str, ...]) -> Result:
         exp = next((Path(arg) for arg in argv if Path(arg).name == "exp.yaml"), None)
         if exp is not None:
             experiment = yaml.safe_load(exp.read_text(encoding="utf-8"))["experiment"]
-            repeats = experiment.get("repeats", 1)
+            repeats = int(overrides.get("++experiment.repeats", experiment.get("repeats", 1)))
             data["experiment"]["repeats"] = repeats
             data["system"]["materialize"] = {"repeats": repeats}
         data["mlsc"]["create_job"]["job"]["job_priority_class"] = priority
         data["mlsc"]["create_job"]["job"]["queue_name"] = overrides.get("++mlsc.create_job.job.queue_name", "gigacode")
         data["system"]["measure_run"] = {"read_only": True}
         data["system"]["s3_base_directory"] = overrides.get("system.s3_base_directory", f"s3://fake/runs/{data['experiment']['run_id']}")
+        if "++execution.task_limit" in overrides:
+            limit = yaml.safe_load(overrides["++execution.task_limit"])
+            data.setdefault("execution", {})["task_limit"] = limit
+            if "++harbor_job.datasets.0.n_tasks" in overrides:
+                data["harbor_job"]["datasets"][0]["n_tasks"] = limit
         resolve_oracle(data, overrides)
         return Result(argv, 0, yaml.safe_dump(data, sort_keys=False))
     steps = overrides.get("main.run", "[]").strip("[]").split(",")

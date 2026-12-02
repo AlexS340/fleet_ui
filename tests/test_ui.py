@@ -618,6 +618,44 @@ async def test_import_oracle_selects_mode_and_judge(user: User, judge):
     assert spec.oracle and spec.model_name == judge and spec.agents_per_replica == 15
 
 
+async def test_edit_uploaded_atlas_limits_without_losing_yaml(user: User):
+    import yaml
+    ctx = fakes.CTX
+    revision = await ctx.manager.prepare("master")
+    (revision.worktree / CONFIGS_REL / "harbor/agent/oracle.yaml").write_text("harbor_job: {agents: [{name: oracle}]}")
+    root = "defaults: [{harbor/agent: oracle}, {harbor/dataset: atlas}, _self_]\nexperiment: {}\ncreate_agent_limit: {initial_limit: 15}"
+    dataset = "harbor_job: {datasets: [{path: /data/atlas/tasks, n_tasks: 279, task_names: [a, b]}]}"
+    await user.open("/runs")
+    user.find("Запустить бенч").click()
+    user.find(marker="experiment-file").trigger("change", {"files": [
+        {"name": "root.yaml", "text": root}, {"name": "atlas.yaml", "text": dataset}]})
+    user.find("Собрать превью").click()
+    await user.should_see("Загружен root.yaml")
+    await user.should_see("Что и где будет запущено")
+    numbers = {e.props["label"]: e for e in sorted(user.find(kind=ui.number).elements, key=lambda e: e.id)}
+    limit = numbers["Лимит задач (пусто — все)"]
+    assert limit.enabled and limit.value == 279
+    limit.set_value(1)
+    numbers["Попыток на задачу"].set_value(4)
+    numbers["Параллельных агентов"].set_value(2)
+    preview = user.find("Превью и preflight")
+    preview.elements = {max(preview.elements, key=lambda e: e.id)}
+    preview.click()
+    await user.should_not_see("Параметры запуска изменились")
+    directory, = ctx.paths.runs.iterdir()
+    assert (directory / "exp.yaml").read_text() == root
+    assert (directory / "harbor/dataset/atlas.yaml").read_text() == dataset
+    resolved = yaml.safe_load((directory / "resolved.yaml").read_text())
+    assert resolved["harbor_job"]["datasets"][0]["n_tasks"] == 1
+    assert resolved["system"]["materialize"]["repeats"] == 4
+    assert resolved["create_agent_limit"]["initial_limit"] == 2
+    limit.set_value(None)
+    preview.click()
+    await user.should_not_see("Параметры запуска изменились")
+    spec = BenchSpec.from_json((directory / "spec.json").read_text())
+    assert "++execution.task_limit=null" in spec.extra and spec.task_limit is None
+
+
 async def test_upload_ambiguous_root_and_dependency(user: User) -> None:
     ctx = fakes.CTX
     revision = await ctx.manager.prepare("master")

@@ -106,6 +106,7 @@ def run_checks(
     recipe: str,
     dataset: str,
     issues: list[Issue],
+    registry_root: Path | None = None,
     session_status: str | None = None,
     openrouter: bool = False,
     oracle: bool = False,
@@ -183,6 +184,8 @@ def run_checks(
     else:
         checks.append(Check("registry", "Реестр датасетов", "ok", f"маппингов {len(mappings)}"))
 
+    configured_root = datasets_root
+    datasets_root = registry_root or configured_root
     if datasets_root is None:
         checks.append(Check("dataset", "Датасет под FLEET_DATASETS_ROOT", "fail", "FLEET_DATASETS_ROOT не задан: настройки → «Корень датасетов»"))
     elif resolved is not None:
@@ -198,12 +201,16 @@ def run_checks(
             m = find_mapping(mappings, datasets_root, path)
             if not path.is_dir() or not any(path.iterdir()):
                 what = "нет каталога" if not path.is_dir() else "пустой каталог"
-                problems.append(f"{what} {path}" + (f" — можно скачать из S3 по реестру {m.name}" if m else "; маппинга в реестре для него нет"))
-                if m is not None and action is None:
+                can_fetch = m is not None and configured_root is not None and (
+                    Path(m.tasks_root).is_absolute() or configured_root.resolve() == datasets_root.resolve())
+                detail = f" — можно скачать из S3 по реестру {m.name}" if can_fetch else (
+                    "; корень эксперимента отличается от каталога загрузки Console" if m else "; маппинга в реестре для него нет")
+                problems.append(f"{what} {path}{detail}")
+                if can_fetch and action is None:
                     action = {"kind": "fetch_dataset", "mapping": m.name, "path": str(path), "task_names": list(d.get("task_names") or [])}
                 continue
             if m is None:
-                problems.append(f"для {path} нет маппинга в реестре (tasks_root)")
+                problems.append(f"Для {path} нет записи реестра, связывающей локальный tasks_root с S3-префиксом task_s3_base. Корень эксперимента: {datasets_root}")
             else:
                 found.append(f"{path.name} → {m.name} ({m.origin})")
         level = "fail" if problems else ("ok" if found else "warn")

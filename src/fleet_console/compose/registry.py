@@ -14,7 +14,7 @@ import shutil
 
 import yaml
 
-from fleet_console.fleetref.profile import CONFIGS_REL
+from fleet_console.fleetref.profile import CONFIGS_REL, DUMMY_ENV
 
 
 @dataclass(frozen=True)
@@ -79,6 +79,15 @@ def build_registry(worktree: Path, overlay: Path, run_dir: Path, *, include: Cal
             shutil.copyfile(m.path, target / Path(m.path).name)
             mappings.append(m)
     return mappings, errors
+
+
+def materialize_root(resolved: dict | None, configured: Path | None, worktree: Path) -> Path | None:
+    """Fleet ищет относительные пути реестра от datasets_root материализатора, с cwd в worktree."""
+    materialize = ((resolved or {}).get("system") or {}).get("materialize") or {}
+    root = materialize.get("datasets_root")
+    if not isinstance(root, str) or not root or root == DUMMY_ENV["FLEET_DATASETS_ROOT"]:
+        return configured
+    return (worktree / root).resolve()
 
 
 def find_mapping(mappings: list[Mapping], datasets_root: Path, task_path: Path) -> Mapping | None:

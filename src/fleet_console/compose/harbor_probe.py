@@ -93,7 +93,7 @@ def check_oracle(job, judge: str, base_url: str) -> None:
         raise ValueError("Verifier настроен на модель-судью. Укажите её ID в поле «Модель-судья LiteLLM»")
 
 
-async def check_materialize(materialize: dict, judge: str | None = None, base_url: str = "") -> int:
+async def check_materialize(materialize: dict, judge: str | None = None, base_url: str = "", *, task_limit: int | None = None) -> int:
     count = 0
     for entry in [materialize, *(materialize.get("additional_jobs") or [])]:
         job = HarborJobConfigSource.model_validate(entry["job_source"]).load()
@@ -107,10 +107,15 @@ async def check_materialize(materialize: dict, judge: str | None = None, base_ur
                 raise ValueError("Harbor вернул задачу без локального пути")
             if problem := invalid_reason(task.path, disabled):
                 raise ValueError(f"{task.path}: {problem}")
+        if task_limit is not None and len(job.tasks) > task_limit:
+            raise ValueError(f"В JobConfig явно выбрано {len(job.tasks)} задач при лимите {task_limit}")
         count += len(job.tasks)
         for dataset in job.datasets:
             try:
-                count += await check_dataset(dataset, disabled)
+                selected = await check_dataset(dataset, disabled)
+                if task_limit is not None and selected > task_limit:
+                    raise ValueError(f"Harbor выбрал {selected} задач при лимите {task_limit}. Проверьте n_tasks в JobConfig")
+                count += selected
             except (ValueError, OSError) as exc:
                 raise ValueError(f"{dataset.path or dataset.name}: {reason(exc)}") from exc
     return count
@@ -118,6 +123,7 @@ async def check_materialize(materialize: dict, judge: str | None = None, base_ur
 
 if __name__ == "__main__":
     try:
-        print(asyncio.run(check_materialize(json.load(sys.stdin), *sys.argv[1:])))
+        payload = json.load(sys.stdin)
+        print(asyncio.run(check_materialize(payload["materialize"], *sys.argv[1:], task_limit=payload["task_limit"])))
     except Exception as error:  # noqa: BLE001 — ошибка любой установленной ревизии должна попасть в preflight
         sys.exit(reason(error))

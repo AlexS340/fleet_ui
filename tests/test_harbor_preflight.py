@@ -62,8 +62,8 @@ def probe(tmp_path, monkeypatch):
     script = Path(__file__).resolve().parents[1] / "src/fleet_console/compose/harbor_probe.py"
     check = runpy.run_path(str(script))["check_materialize"]
 
-    async def run(*args):
-        return await check({"job_source": {"config": {}}}, *args)
+    async def run(*args, **kwargs):
+        return await check({"job_source": {"config": {}}}, *args, **kwargs)
 
     return run, job, dataset, first, second
 
@@ -150,3 +150,12 @@ async def test_oracle_checks_the_job_loaded_by_harbor(probe):
     job.agents[0].name = "terminus-2"
     with pytest.raises(ValueError, match="агент oracle"):
         await run("judge", base)
+
+
+async def test_harbor_refuses_more_tasks_than_requested(probe):
+    run, job, dataset, _, _ = probe
+    job.verifier.disable = True
+    with pytest.raises(ValueError, match="Harbor выбрал 2 задач при лимите 1"):
+        await run(task_limit=1)
+    dataset.limit = 1
+    assert await run(task_limit=1) == 1

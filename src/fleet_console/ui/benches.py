@@ -47,9 +47,9 @@ from fleet_console.compose.model_route import model_route_problem
 from fleet_console.compose.policy import private_root, supports_private_measure
 from fleet_console.compose.task_issues import task_issue_checks
 from fleet_console.compose.provenance import Candidate, build_index, layers, lookup, tree_nodes, value_at
-from fleet_console.compose.registry import Mapping, bench_slug, group_tasks_roots, list_mappings, registry_choices
+from fleet_console.compose.registry import Mapping, bench_slug, group_tasks_roots, list_mappings, materialize_root, registry_choices
 from fleet_console.compose.task_resources import task_resources
-from fleet_console.compose.reuse import config_path, dependencies, imported_judge, preset_from_run
+from fleet_console.compose.reuse import config_path, dependencies, imported_judge, imported_overrides, limit_overrides, preset_from_run
 from fleet_console.context import AppContext
 from fleet_console.fleetref.manager import PrepareError, ReadyRevision
 from fleet_console.fleetref.profile import CONFIGS_REL, list_groups
@@ -464,7 +464,7 @@ def _new_bench_dialog(
         advanced.set_visibility(admin)
         carry_files = ui.checkbox("Сохранить ручные правки YAML").set_visibility(False)
         manual_note = ui.label(
-            "Сохранённый exp.yaml задаёт поля формы. Его можно изменить в полном конфиге или пересобрать из полей, сняв галочку."
+            "Изменения полей применяются поверх загруженных YAML. Сами файлы доступны в «Дополнительно → Полный конфиг»."
         ).classes("text-xs opacity-70").set_visibility(False)
         preview_box = ui.column().classes("w-full gap-1")
         checks_box = ui.column().classes("w-full gap-1")
@@ -511,13 +511,21 @@ def _new_bench_dialog(
             try:
                 judge_name = ""
                 parallel = positive("agents_per_replica", apr.value or 1)
+                rel = f"harbor/dataset/{members.get('harbor/dataset')}.yaml"
+                data = files.get(rel)
+                if data is None and "harbor/dataset" in members:
+                    path = next((base / rel for base in (revision.worktree / CONFIGS_REL, OVERLAY_DIR) if (base / rel).is_file()), None)
+                    data = path.read_text(encoding="utf-8") if path else None
+                dataset_config = yaml.safe_load(data) if data else {}
+                if not isinstance(dataset_config, dict):
+                    dataset_config = {}
+                datasets = (document.get("harbor_job") or {}).get("datasets", (dataset_config.get("harbor_job") or {}).get("datasets"))
+                if isinstance(datasets, list) and datasets and all(isinstance(d, dict) for d in datasets):
+                    count = datasets[0].get("n_tasks")
+                    if type(count) is int and all(d.get("n_tasks") == count for d in datasets):
+                        limit = count
                 if imported_oracle:
-                    rel = f"harbor/dataset/{members.get('harbor/dataset')}.yaml"
-                    data = files.get(rel)
-                    if data is None and "harbor/dataset" in members:
-                        path = next((base / rel for base in (revision.worktree / CONFIGS_REL, OVERLAY_DIR) if (base / rel).is_file()), None)
-                        data = path.read_text(encoding="utf-8") if path else None
-                    judge_name = imported_judge(document, yaml.safe_load(data) if data else {})
+                    judge_name = imported_judge(document, dataset_config)
                     initial_limit = (document.get("create_agent_limit") or {}).get("initial_limit")
                     if type(initial_limit) is int and initial_limit > 0:
                         parallel = initial_limit
@@ -779,15 +787,24 @@ def _new_bench_dialog(
                     if control.value is None and isinstance(member, str) and f"{group}/{member}.yaml" in files:
                         control.set_value(OWN_MODEL_PREFIX + member if control is model_select else member)
             frozen = bool(carry_files.value and setup and "exp.yaml" in setup.config_files)
-            for element in (oracle, model_select, router_model, agent_select, dataset_select, custom_path, custom_benchmark, custom_mapping,
-                            apr, task_limit, profile, inference, harbor_job_text):
+            for element in (oracle, model_select, dataset_select, custom_path, custom_benchmark, custom_mapping, harbor_job_text):
                 element.set_enabled(not frozen)
-            apr.set_enabled(oracle.value or not frozen)
-            repeats.set_enabled(not (frozen or draft.manual))
+            refs = {str(Path(rel).parent) for rel in dependencies(files["exp.yaml"])} if frozen else set()
+            if frozen and "mlsc/model" in refs and not oracle.value and model_select.value != "openrouter":
+                model_select.set_options({key: value for key, value in model_select.options.items()
+                                          if key.startswith((OWN_MODEL_PREFIX, SESSION_PREFIX))})
+                model_select.enable()
+            if frozen and isinstance(setup.dataset, str) and "harbor/dataset" in refs:
+                members = set(groups.get("harbor/dataset", [])) | {
+                    Path(rel).stem for rel in files if Path(rel).parent.as_posix() == "harbor/dataset"}
+                dataset_select.set_options({k: v for k, v in dataset_select.options.items() if k in members})
+                dataset_select.enable()
+            agent_select.set_enabled(not frozen or "harbor/agent" in refs)
+            profile.set_enabled(not frozen or "execution" in refs)
+            repeats.set_enabled(frozen or not draft.manual)
             manual_note.set_visibility(frozen)
             refresh_gpu()
-            if frozen:
-                jobs.disable()
+
 
         def dataset_value() -> str | DatasetRef:
             if is_path_dataset():
@@ -817,6 +834,8 @@ def _new_bench_dialog(
                 raise BenchError("для своего датасета нужны путь и benchmark")
             if (not oracle.value and (not model_select.value or not agent_select.value)) or profile.value not in profile.options:
                 raise BenchError("выберите модель, агента и профиль")
+            if task_limit.value is not None and (task_limit.value < 1 or not float(task_limit.value).is_integer()):
+                raise BenchError("Лимит задач должен быть целым числом от 1")
             attempts = repeats.value
             if attempts is None or attempts < 1 or not float(attempts).is_integer():
                 raise BenchError("Попыток на задачу: задайте целое число от 1")
@@ -908,10 +927,19 @@ def _new_bench_dialog(
                     path.write_text(content, encoding="utf-8")
                 applied_files.clear()
                 applied_files.update(files)
+                imported = setup if "exp.yaml" in files else None
+                if imported:
+                    spec = imported_overrides(spec, imported)
                 spec.write(force=not draft.manual and "exp.yaml" not in files)
                 draft.spec = spec
                 mappings, registry_errors = build_registry(spec.worktree, spec.overlay, spec.run_dir, include=visible_mapping)
                 draft.resolved, draft.resolve_error = await ctx.benches.print_config(spec)
+                if imported and spec.task_limit != imported.execution.task_limit and draft.resolved is not None:
+                    limited = limit_overrides(spec, draft.resolved)
+                    if limited != spec:
+                        spec = draft.spec = limited
+                        spec.write()
+                        draft.resolved, draft.resolve_error = await ctx.benches.print_config(spec)
                 session_status = ctx.sessions.get(spec.session.id).status if spec.session else None
                 draft.preview = from_resolved(
                     draft.resolved or {}, revision=_revision_title(revision), context=ctx.kube_status.context or "", run_dir=spec.run_dir,
@@ -922,7 +950,9 @@ def _new_bench_dialog(
                 draft.checks = run_checks(
                     secrets=ctx.benches.secrets(), personal_key=bool(ctx.benches.openrouter_keys.get(ctx.access.id)) if spec.openrouter else False,
                     kube=ctx.kube_status, profile=revision.profile, own_model=spec.uses_mlsc and spec.session is None, oracle=spec.oracle, openrouter=spec.openrouter, resolved=draft.resolved,
-                    resolve_error=draft.resolve_error, datasets_root=ctx.settings.datasets_root_path(), mappings=mappings, registry_errors=registry_errors,
+                    resolve_error=draft.resolve_error, datasets_root=ctx.settings.datasets_root_path(),
+                    registry_root=materialize_root(draft.resolved, ctx.settings.datasets_root_path(), spec.worktree),
+                    mappings=mappings, registry_errors=registry_errors,
                     foreign_models=foreign, model_name=spec.effective_model or draft.preview.model, agent=spec.agent, recipe=spec.recipe,
                     dataset=spec.dataset_label, issues=load_issues(), session_status=session_status, overlay_drift=[d.summary for d in draft.drift],
                 )
@@ -958,7 +988,7 @@ def _new_bench_dialog(
                 if admin:
                     upload_button.enable()
             config_button.enable()
-            if draft.manual:
+            if draft.manual and "exp.yaml" not in applied_files:
                 repeats.disable()
             render_preview()
 

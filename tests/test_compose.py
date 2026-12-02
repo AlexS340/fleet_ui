@@ -312,6 +312,26 @@ def test_preflight_offers_dataset_fetch_when_dir_missing(tmp_path: Path) -> None
     assert check.action is None and "маппинга в реестре для него нет" in check.detail
 
 
+def test_atlas_preflight_uses_experiment_root(tmp_path):
+    from fleet_console.compose.registry import materialize_root, read_mapping
+    configured = tmp_path / "console-datasets"
+    worktree = tmp_path / "revision"
+    actual = tmp_path / "harbor_datasets"
+    tasks = actual / "swe-atlas-v11/tasks"
+    (tasks / "qa-example").mkdir(parents=True)
+    overlay = Path(__file__).resolve().parents[1] / "overlay/configs/datasets/swe-atlas-v11.yaml"
+    mapping = read_mapping(overlay, "overlay")
+    resolved = {"system": {"materialize": {"datasets_root": "../harbor_datasets"}},
+                "harbor_job": {"datasets": [{"path": str(tasks)}]}}
+    root = materialize_root(resolved, configured, worktree)
+    assert root == actual and mapping.task_s3_base == "swe-atlas-v11/tasks"
+    assert materialize_root({}, configured, worktree) == configured
+    checks = run_checks(secrets={}, kube=KubeStatus(), profile=_profile(), own_model=False, resolved=resolved,
+                        resolve_error="", datasets_root=configured, registry_root=root, mappings=[mapping],
+                        registry_errors=[], foreign_models=set(), model_name="", agent="oracle", recipe="oracle", dataset="atlas", issues=[])
+    assert next(c for c in checks if c.key == "dataset").ok
+
+
 async def test_dataset_fetch_plan_and_job(tmp_path: Path) -> None:
     from fleet_console.compose import DatasetFetcher, plan_fetch
     from fleet_console.compose.datasets import parse_prefixes
