@@ -308,7 +308,7 @@ class BenchRun:
 
     @property
     def own_model(self) -> bool:
-        return self.session_id is None and self.inference != "openrouter"
+        return self.session_id is None and self.inference not in {"openrouter", "oracle"}
 
     @property
     def holds_gpu(self) -> bool:

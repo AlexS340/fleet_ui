@@ -26,12 +26,12 @@ import yaml
 from fleet_console.auth import Access, AccessDenied
 from fleet_console.compose import BenchSpec, Check, Preview, SessionLink, from_resolved
 from fleet_console.compose.local_datasets import LocalDataset
-from fleet_console.compose.model_route import model_route_problem
+from fleet_console.compose.model_route import judge_availability, model_route_problem
 from fleet_console.compose.policy import check_gpu, private_root, supports_private_measure
 from fleet_console.compose.task_issues import task_issue_checks
 from fleet_console.connect import openrouter
 from fleet_console.runs import openrouter as proxy
-from fleet_console.connect.gateway import cluster_models, parse_target
+from fleet_console.connect.gateway import cluster_base_url, cluster_models, parse_target
 from fleet_console.control.runs import active_workflows
 from fleet_console.fleetref.profile import DUMMY_ENV
 from fleet_console.models import SessionManager
@@ -200,7 +200,7 @@ class BenchManager:
         except OSError as exc:
             raise BenchError(f"нет {path}: каталог прогона удалён?") from exc
         session = self.session_link(run.session_id) if run.session_id else None
-        return replace(BenchSpec.from_json(text, pod="" if run.inference == "openrouter" else await self._pod(), session=session), mlsc_base_url=self.settings.cluster.mlsc_base_url)
+        return replace(BenchSpec.from_json(text, pod="" if run.inference in {"openrouter", "oracle"} else await self._pod(), session=session), mlsc_base_url=self.settings.cluster.mlsc_base_url)
 
     # --- карточка: задачи, логи, S3 -----------------------------------------------
     def aws_env(self) -> dict[str, str]:
@@ -365,8 +365,11 @@ class BenchManager:
         probe = Path(__file__).resolve().parents[1] / "compose" / "harbor_probe.py"
         materialize = (resolved.get("system") or {}).get("materialize") or {}
         try:
+            args = [str(spec.worktree / ".venv/bin/python"), "-I", "-B", str(probe)]
+            if spec.oracle:
+                args.extend([spec.model_name, cluster_base_url(self.settings.cluster.litellm_gateway)])
             result = await self.runner.run(
-                [str(spec.worktree / ".venv/bin/python"), "-I", "-B", str(probe)],
+                args,
                 cwd=spec.worktree, env=DUMMY_ENV, timeout=300, stdin=json.dumps(materialize),
             )
             if not result.ok:
@@ -456,7 +459,7 @@ class BenchManager:
         now = self.clock()
         run = BenchRun(
             id=spec.run_id, status="queued", created_at=_iso(now), preset=spec.preset, ref=ref, sha=spec.sha,
-            worktree=str(spec.worktree), dir=str(spec.run_dir), recipe=spec.recipe, model=spec.effective_model or preview.model,
+            worktree=str(spec.worktree), dir=str(spec.run_dir), recipe=spec.recipe, model="oracle" if spec.oracle else spec.effective_model or preview.model,
             agent=spec.agent, dataset=spec.dataset if isinstance(spec.dataset, str) else spec.dataset.model_dump_json(),
             jobs=spec.effective_jobs, agents_per_replica=spec.agents_per_replica, task_limit=spec.task_limit, inference=actual.inference,
             session_id=spec.session.id if spec.session else None, stage="preflight", preview_json=preview.to_json(),
@@ -479,7 +482,7 @@ class BenchManager:
             raise BenchError("Итоговый конфиг меняет ID прогона")
         if problem := await model_route_problem(spec, resolved, preview, self.runner, self.settings, session_ready=True):
             raise BenchError(problem)
-        if not spec.openrouter and not spec.session and (problem := job_priority_problem(preview.queue, preview.job_priority)):
+        if spec.uses_mlsc and not spec.session and (problem := job_priority_problem(preview.queue, preview.job_priority)):
             raise BenchError(problem)
         if spec.read_only_measure and (system.get("measure_run") or {}).get("read_only") is not True:
             raise BenchError("Итоговый конфиг не подтверждает приватный замер read_only")
@@ -524,7 +527,7 @@ class BenchManager:
     async def retry_failed(self, run_id: str, selection: dict[str, int], *, access: Access | None = None) -> None:
         async with self._actions.setdefault(run_id, asyncio.Lock()):
             run = access.run(run_id) if access else self.get(run_id)
-            if run.active or not selection or (run.version_id is None and run.inference != "openrouter"):
+            if run.active or not selection or (run.version_id is None and run.inference not in {"openrouter", "oracle"}):
                 raise BenchError("Для повтора нужен завершённый прогон с неудачными попытками")
             if access and run.session_id:
                 access.session(run.session_id)
@@ -540,7 +543,7 @@ class BenchManager:
         if sub is None or sub.alive or await active_workflows(self.runner, self.settings.namespace, run.id):
             raise BenchError("Нужен остановленный сабмиттер без активных workflows и сохранённые манифесты")
         spec = await self.spec_of(run)
-        configuration = {} if spec.openrouter else await self._configuration()
+        configuration = await self._configuration() if spec.uses_mlsc else {}
         if spec.openrouter:
             if proxy.owner(spec).alive() or await proxy.resources(self.runner, spec):
                 raise BenchError("Предыдущий прокси ещё активен")
@@ -548,7 +551,7 @@ class BenchManager:
             version = mlsc.created_version(configuration, run.id, run.version_id)
             if spec.read_version_id() != version or not mlsc.is_stopped(configuration, version):
                 raise BenchError("MLSC не подтвердил остановку исходной версии модели")
-        elif (not spec.session or spec.session.version_id != run.version_id
+        elif spec.uses_mlsc and (not spec.session or spec.session.version_id != run.version_id
               or not mlsc.replica_counts(configuration, run.version_id)[1]):
             raise BenchError("Исходная сессия модели недоступна")
         results = s3.scan_results(await self.s3_objects(run.id))
@@ -557,7 +560,9 @@ class BenchManager:
         return results
 
     async def _restore_retry_limit(self, run: BenchRun, spec: BenchSpec) -> None:
-        if spec.openrouter:
+        if spec.oracle and (problem := await judge_availability(spec, self.runner, self.settings)):
+            raise BenchError(problem)
+        if not spec.uses_mlsc:
             await self.agent_limit(run.id, spec.agents_per_replica)
             self.store.update_bench(run.id, agent_limit=spec.agents_per_replica)
             return
@@ -601,7 +606,7 @@ class BenchManager:
         if not run.stage:
             raise BenchError("стадия неизвестна")
         spec = await self.spec_of(run)
-        if spec.openrouter:
+        if not spec.uses_mlsc:
             await self._reconcile_model(run, spec, run.stage)
         request = self.store.request(run_id)
         if request and request["state"] == "released":
@@ -966,7 +971,7 @@ class BenchManager:
             self.store.update_bench(run_id, requeues=run.requeues + 1, stage=stages[next_index])
         if ok and stage == "stop_llm":
             await self._wait_for_gpu_release(run_id)
-        if ok and stage == "upload" and spec.openrouter:
+        if ok and stage == "upload" and not spec.uses_mlsc:
             self.store.update_bench(run_id, agent_limit=spec.agents_per_replica)
         if ok and stage == "measure":
             await self.save_measurement(run_id)
@@ -1007,6 +1012,10 @@ class BenchManager:
         return bool(matches) and int(matches[-1][0]) > 0
 
     async def _reconcile_model(self, run: BenchRun, spec: BenchSpec, stage: str) -> None:
+        if spec.oracle:
+            if stage in {"upload", "launch", "execute", "requeue"} and (problem := await judge_availability(spec, self.runner, self.settings)):
+                raise BenchError(problem)
+            return
         if spec.openrouter:
             if stage in {"upload", "launch", "execute", "requeue", "retry_limit"} and not proxy.owner(spec).alive():
                 raise BenchError("Процесс OpenRouter завершился. Остановите прогон для очистки")
@@ -1065,6 +1074,8 @@ class BenchManager:
             self.store.finish_bench_stage(sid, 0)
             return True
         env = self.env_for_fleet()
+        if spec.oracle:
+            env["MLSC_TOKEN"] = DUMMY_ENV["MLSC_TOKEN"]  # импортированный mlsc/common может ссылаться на oc.env
         if spec.openrouter:
             env["OPENROUTER_TOKEN"] = "unused"
         if stage == "measure" and spec.read_only_measure:
@@ -1073,6 +1084,8 @@ class BenchManager:
         steps = STAGE_STEPS[stage]
         if spec.openrouter and stage == "upload":
             steps = ["openrouter.create_agent_limit", *steps[1:]]
+        if spec.oracle and stage == "upload":
+            steps = ["create_agent_limit", *steps[1:]]
         argv = spec.argv(steps)
         files = StageFiles.for_stage(spec.logs_dir, stage)
         files.clear()
@@ -1100,7 +1113,7 @@ class BenchManager:
         stale = obs.runs.at is None or (datetime.now(timezone.utc) - obs.runs.at).total_seconds() > self.settings.bench.poll_seconds
         # Даже свежий общий снимок мог быть снят до upload/launch этого прогона.
         missing = not any(s.run_id == run_id for s in obs.submitter.data or [])
-        sources = (obs.runs, obs.submitter) if spec.openrouter else (obs.runs, obs.submitter, obs.mlsc)
+        sources = (obs.runs, obs.submitter) if not spec.uses_mlsc else (obs.runs, obs.submitter, obs.mlsc)
         if fresh or stale or missing or any(src.error for src in sources):
             await obs.refresh()
         for source in sources:

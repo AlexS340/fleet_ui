@@ -72,6 +72,11 @@ def parse_target(text: str) -> tuple[str, str, int]:
     return namespace, service, int(port or 80)
 
 
+def cluster_base_url(target: str) -> str:
+    namespace, service, port = parse_target(target)
+    return f"http://{service}.{namespace}:{port}/v1"
+
+
 def free_port(preferred: int) -> int:
     """Предпочтительный локальный порт, если свободен, иначе любой свободный."""
     for port in (preferred, 0):

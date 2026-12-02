@@ -51,6 +51,7 @@ class Preview:
     pending_dir: str = ""
     session: str = ""  # id сессии, если бенч на ней
     job_priority: str = ""
+    judge: str = ""
     upstream: str = ""
     repeats: int = 1
 
@@ -73,14 +74,15 @@ class Preview:
         return [
             ("Ревизия fleet", self.revision),
             ("Кластер", self.cluster),
+            ("Судья", self.judge or "Без судьи") if self.inference == "oracle" else
             ("Модель", self.model if self.inference == "openrouter" else f"{self.model} · образ {self.model_image or '?'} · очередь {self.queue or '?'} · {model_src}"),
             *([("Приоритет джобы", self.job_priority)] if self.job_priority and not self.session else []),
-            ("GPU", "0 для инференса" if self.inference == "openrouter" else f"{self.replicas} × {self.instance_type or '?'}{gpu}"),
-            ("Инференс", f"{self.inference} · {self.upstream or self.gateway}"),
+            ("GPU", "0 для инференса" if self.inference in {"openrouter", "oracle"} else f"{self.replicas} × {self.instance_type or '?'}{gpu}"),
+            *([("Инференс", f"{self.inference} · {self.upstream or self.gateway}")] if self.inference != "oracle" else []),
             ("Агент", f"{', '.join(self.agents) or '?'} · раннер {self.agent_image or '?'}"),
             ("Задачи", f"{self.benchmark}: {datasets} · {tasks} · пул узлов {self.node_pool}"),
             ("Попыток на задачу", str(self.repeats)),
-            ("Параллелизм", f"{self.agent_limit} агентов" if self.inference == "openrouter" else f"лимит {self.agent_limit} = {self.replicas} реплик × {self.agents_per_replica} агентов"),
+            ("Параллелизм", f"{self.agent_limit} агентов" if self.inference in {"openrouter", "oracle"} else f"лимит {self.agent_limit} = {self.replicas} реплик × {self.agents_per_replica} агентов"),
             ("Таймауты", self.timeouts),
             ("Результаты", self.s3),
             ("Очередь сабмиттера", self.pending_dir),
@@ -144,7 +146,8 @@ def from_resolved(
         queue=str(job.get("queue_name") or ""),
         replicas=int(experiment.get("jobs") or 0),
         upstream=str(_get(resolved, "openrouter", "upstream_url", default="")),
-        gpu_per_instance=0 if "openrouter" in resolved else gpu_in(job.get("instance_type_name")),
+        judge=str(_get(harbor_job, "verifier", "env", "JUDGE_MODEL", default="") or ""),
+        gpu_per_instance=0 if "openrouter" in resolved or experiment.get("inference") == "oracle" else gpu_in(job.get("instance_type_name")),
         inference=str(experiment.get("inference") or "litellm"),
         gateway=str(gateway),
         agents=[str(a.get("name", "?")) for a in harbor_job.get("agents") or [] if isinstance(a, dict)],

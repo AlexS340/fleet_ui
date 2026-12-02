@@ -231,6 +231,25 @@ def make_worktree(root: Path) -> Path:
     return root
 
 
+def resolve_oracle(data, overrides):
+    if overrides.get("++experiment.inference") != "oracle":
+        return
+    import json
+    from fleet_console.compose.preflight import STEPS_COMMON
+    model = json.loads(overrides["++experiment.model_name"])
+    parallel = int(overrides["++create_agent_limit.initial_limit"])
+    data.pop("mlsc")
+    data["experiment"].update(inference="oracle", model_name=model, jobs=1, agents_per_replica=parallel)
+    data["harbor_job"]["agents"] = [{"name": "oracle"}]
+    if "++harbor_job.verifier.env.JUDGE_MODEL" in overrides:
+        data["harbor_job"]["verifier"] = {"env": {"JUDGE_MODEL": model, "JUDGE_BASE_URL": overrides["++harbor_job.verifier.env.JUDGE_BASE_URL"]}}
+    data["create_agent_limit"] = {"_target_": "fleet.agent_limit.AgentLimitCreate", "initial_limit": parallel}
+    for path in STEPS_COMMON:
+        section, name = path.split(".")
+        if section == "system":
+            data[section].setdefault(name, {})["_target_"] = name
+
+
 def fake_fleet(argv: tuple[str, ...]) -> Result:
     """`uv run … fleet`: create_job пишет version_id, materialize — tasks.json, --print-config отдаёт конфиг; остальное успешно."""
     overrides = {b.split("=", 1)[0]: b.split("=", 1)[1] for a, b in zip(argv, argv[1:]) if a == "-o" and "=" in b}
@@ -254,6 +273,7 @@ def fake_fleet(argv: tuple[str, ...]) -> Result:
         data["mlsc"]["create_job"]["job"]["queue_name"] = overrides.get("++mlsc.create_job.job.queue_name", "gigacode")
         data["system"]["measure_run"] = {"read_only": True}
         data["system"]["s3_base_directory"] = overrides.get("system.s3_base_directory", f"s3://fake/runs/{data['experiment']['run_id']}")
+        resolve_oracle(data, overrides)
         return Result(argv, 0, yaml.safe_dump(data, sort_keys=False))
     steps = overrides.get("main.run", "[]").strip("[]").split(",")
     if steps[0] == "mlsc.create_job":

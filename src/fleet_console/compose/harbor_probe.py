@@ -80,10 +80,25 @@ async def check_dataset(dataset, disabled: bool) -> int:
     return len(configs)
 
 
-async def check_materialize(materialize: dict) -> int:
+def check_oracle(job, judge: str, base_url: str) -> None:
+    if not job.agents or any(a.name != "oracle" or a.model_name or a.import_path for a in job.agents):
+        raise ValueError("В итоговом JobConfig нужен агент oracle без модели")
+    if job.verifier.disable:
+        raise ValueError("Для Oracle нужна включённая проверка решения")
+    env = job.verifier.env
+    if judge:
+        if env.get("JUDGE_MODEL") != judge or env.get("JUDGE_BASE_URL") != base_url:
+            raise ValueError("Verifier должен использовать выбранного судью через кластерный LiteLLM")
+    elif any(key.startswith("JUDGE_") and value for key, value in env.items()):
+        raise ValueError("Verifier настроен на модель-судью. Укажите её ID в поле «Модель-судья LiteLLM»")
+
+
+async def check_materialize(materialize: dict, judge: str | None = None, base_url: str = "") -> int:
     count = 0
     for entry in [materialize, *(materialize.get("additional_jobs") or [])]:
         job = HarborJobConfigSource.model_validate(entry["job_source"]).load()
+        if judge is not None:
+            check_oracle(job, judge, base_url)
         disabled = job.verifier.disable
         if not job.tasks and not job.datasets:
             raise ValueError("пустая выборка задач в JobConfig")
@@ -103,6 +118,6 @@ async def check_materialize(materialize: dict) -> int:
 
 if __name__ == "__main__":
     try:
-        print(asyncio.run(check_materialize(json.load(sys.stdin))))
+        print(asyncio.run(check_materialize(json.load(sys.stdin), *sys.argv[1:])))
     except Exception as error:  # noqa: BLE001 — ошибка любой установленной ревизии должна попасть в preflight
         sys.exit(reason(error))

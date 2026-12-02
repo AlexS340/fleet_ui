@@ -7,7 +7,7 @@ import yaml
 
 from fleet_console.compose.preview import Preview
 from fleet_console.compose.spec import BenchSpec
-from fleet_console.connect.gateway import cluster_models, parse_target
+from fleet_console.connect.gateway import cluster_base_url, cluster_models, parse_target
 from fleet_console.observe.nginx import model_replicas
 from fleet_console.runner import Runner
 from fleet_console.settings import Settings
@@ -39,8 +39,26 @@ def _source_problem(source: object, field: str, worktree: Path, expected: str) -
     return _agents_problem(config, field, expected)
 
 
+async def judge_availability(spec: BenchSpec, runner: Runner, settings: Settings) -> str:
+    if not spec.model_name:
+        return ""
+    try:
+        base = cluster_base_url(settings.cluster.litellm_gateway)
+        models = await cluster_models(runner, settings.namespace, settings.cluster.submitter_pod, base)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return f"Не удалось проверить судью в LiteLLM: {exc}"
+    if spec.model_name not in {m.id for m in models}:
+        return f"В LiteLLM отсутствует модель-судья {spec.model_name!r}"
+    return ""
+
+
 async def model_route_problem(spec: BenchSpec, resolved: dict, preview: Preview, runner: Runner,
                               settings: Settings, *, session_ready: bool) -> str:
+    if spec.oracle:
+        if (preview.inference != "oracle" or preview.model != spec.effective_model or preview.replicas != 1
+                or preview.agent_limit != spec.agents_per_replica or "openrouter" in resolved):
+            return "Параметры Oracle в итоговом эксперименте расходятся с формой"
+        return await judge_availability(spec, runner, settings)
     experiment = resolved.get("experiment") or {}
     model = experiment.get("model_name")
     served = (resolved.get("mlsc") or {}).get("served_model_name")

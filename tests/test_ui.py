@@ -596,6 +596,28 @@ async def test_import_run_local_groups_and_attach_missing_agent(user: User, with
     assert not ctx.store.benches()
 
 
+@pytest.mark.parametrize("judge", ["", "GLM-5.3-Flash-atlas"])
+async def test_import_oracle_selects_mode_and_judge(user: User, judge):
+    ctx = fakes.CTX
+    revision = await ctx.manager.prepare("master")
+    cfg = revision.worktree / CONFIGS_REL
+    (cfg / "harbor/agent/oracle.yaml").write_text("harbor_job: {agents: [{name: oracle}]}")
+    root = "defaults: [{harbor/agent: oracle}, {harbor/dataset: atlas}, _self_]\nexperiment: {model_name: GLM-5.3-Flash-atlas}\ncreate_agent_limit: {initial_limit: 15}"
+    dataset = "harbor_job: {verifier: {env: {JUDGE_MODEL: '${experiment.model_name}'}}}" if judge else "harbor_job: {}"
+    await user.open("/runs")
+    user.find("Запустить бенч").click()
+    user.find(marker="experiment-file").trigger("change", {"files": [
+        {"name": "root.yaml", "text": root}, {"name": "atlas.yaml", "text": dataset}]})
+    user.find("Собрать превью").click()
+    await user.should_see("Загружен root.yaml")
+    await user.should_see("Что и где будет запущено")
+    assert any(e.value for e in user.find(marker="oracle-run").elements)
+    assert any(e.value == judge for e in user.find(marker="oracle-judge").elements)
+    directory, = ctx.paths.runs.iterdir()
+    spec = BenchSpec.from_json((directory / "spec.json").read_text())
+    assert spec.oracle and spec.model_name == judge and spec.agents_per_replica == 15
+
+
 async def test_upload_ambiguous_root_and_dependency(user: User) -> None:
     ctx = fakes.CTX
     revision = await ctx.manager.prepare("master")

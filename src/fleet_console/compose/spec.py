@@ -97,9 +97,24 @@ class BenchSpec:
 
     upstream: str = ""
 
+    def __post_init__(self) -> None:
+        if self.oracle:
+            if self.agent != "oracle" or self.session or self.jobs != 1 or self.agents_per_replica < 1:
+                raise ValueError("Для Oracle нужен агент oracle и положительный лимит параллельных задач")
+            if self.model_name and not re.fullmatch(r"[A-Za-z0-9_./:-]+", self.model_name):
+                raise ValueError("Введите точный ID модели-судьи LiteLLM")
+
     @property
     def openrouter(self) -> bool:
         return self.inference == "openrouter"
+
+    @property
+    def oracle(self) -> bool:
+        return self.inference == "oracle"
+
+    @property
+    def uses_mlsc(self) -> bool:
+        return not (self.openrouter or self.oracle)
 
     @property
     def proxy_id(self) -> str:
@@ -107,6 +122,8 @@ class BenchSpec:
 
     @property
     def result_model(self) -> str:
+        if self.oracle:
+            return "oracle"
         return model_route(self.model_name, self.model_name) if self.openrouter else self.effective_model
 
     # --- пути -------------------------------------------------------------
@@ -168,6 +185,8 @@ class BenchSpec:
 
     @property
     def effective_model(self) -> str:
+        if self.oracle:
+            return self.model_name or "oracle"
         if self.openrouter:
             return self.model_name
         if self.session:
@@ -189,7 +208,7 @@ class BenchSpec:
         ]
         if self.openrouter:
             head += ["  - openrouter: common", "  - mode: openrouter"]
-        else:
+        elif self.uses_mlsc:
             head += ["  - mlsc/common@mlsc           # общие шаги MLSC: start_llm, check, stop",
                      f"  - mlsc/model: {self.session.recipe if self.session else self.recipe}"]
         head += [
@@ -207,7 +226,7 @@ class BenchSpec:
             "",
             "experiment:",
             "  run_id: ???                  # задаёт сервис: имя каталога прогона",
-            ("  model_name: " + json.dumps(self.model_name)) if self.openrouter else "  model_name: ${mlsc.served_model_name}",
+            ("  model_name: " + json.dumps(self.effective_model)) if not self.uses_mlsc else "  model_name: ${mlsc.served_model_name}",
             f"  jobs: {self.jobs}" + ("                      # у сессии своё число реплик: сервис переопределяет" if self.session else ""),
             f"  agents_per_replica: {self.agents_per_replica}",
             *([f"  repeats: {self.repeats}"] if self.repeats != 1 else []),
@@ -220,9 +239,13 @@ class BenchSpec:
             f"  task_limit: {self.task_limit if self.task_limit else 'null'}            # null — все задачи датасета",
         ]
         body: dict[str, Any] = {}
-        if not self.openrouter and self.model_name and not self.session:
+        if self.uses_mlsc and self.model_name and not self.session:
             body["mlsc"] = {"served_model_name": self.model_name}
         harbor_job = dict(self.harbor_job)
+        if self.oracle and self.model_name:
+            verifier = dict(harbor_job.get("verifier") or {})
+            verifier["env"] = dict(verifier.get("env") or {}, JUDGE_MODEL="${experiment.model_name}", JUDGE_BASE_URL=self.upstream)
+            harbor_job["verifier"] = verifier
         if isinstance(self.dataset, DatasetRef):
             harbor_job["datasets"] = [{"path": "${system.datasets_root}/" + self.dataset.path.strip("/"), "n_tasks": "${execution.task_limit}"}]
             body["harbor_dataset"] = {"benchmark": self.dataset.benchmark}
@@ -288,11 +311,19 @@ class BenchSpec:
         ]
         if self.openrouter:
             values += [f"openrouter.resource_id={self.proxy_id}", f"openrouter.state_file={self.run_dir / 'proxy.json'}",
-                       f"openrouter.upstream_url={self.upstream}", "openrouter.rewrite_v1=false",
-                       f"system.workflow_builder.model_label={self.result_model}",
-                       f"system.submitter_launch.model_name={self.result_model}",
-                       f"system.pod_upload.model_label={self.result_model}",
-                       "system.s3_base_directory=${system.bucket}/${system.namespace}/" + self.result_model + "/" + self.run_id]
+                       f"openrouter.upstream_url={self.upstream}", "openrouter.rewrite_v1=false"]
+        elif self.oracle:
+            values += [
+                "++experiment.inference=oracle", "++experiment.jobs=1",
+                f"++experiment.agents_per_replica={self.agents_per_replica}",
+                f"++experiment.model_name={json.dumps(self.effective_model)}",
+                "++create_agent_limit._target_=fleet.agent_limit.AgentLimitCreate",
+                "++create_agent_limit.namespace=${system.namespace}", "++create_agent_limit.pod_name=${system.submitter_pod}",
+                "++create_agent_limit.run_id=${experiment.run_id}", f"++create_agent_limit.initial_limit={self.agents_per_replica}",
+            ]
+            if self.model_name:
+                values += ["++harbor_job.verifier.env.JUDGE_MODEL=${experiment.model_name}",
+                           f"++harbor_job.verifier.env.JUDGE_BASE_URL={self.upstream}"]
         else:
             values.append(f"mlsc.version_id_file={self.version_id_file}")
             if self.pod:
@@ -304,6 +335,11 @@ class BenchSpec:
                 values.append(f"mlsc.served_model_name={self.effective_model}")
             if self.isolate_model:
                 values.append("experiment.model_name=${mlsc.served_model_name}")
+        if not self.uses_mlsc:
+            values += [f"system.workflow_builder.model_label={self.result_model}",
+                       f"system.submitter_launch.model_name={self.result_model}",
+                       f"system.pod_upload.model_label={self.result_model}",
+                       "system.s3_base_directory=${system.bucket}/${system.namespace}/" + self.result_model + "/" + self.run_id]
         if self.isolate_model:
             values.append(f"system.pending_dir=/manifests/harbor_run/{self.run_id}/pending")
         if self.private_s3_root:
@@ -322,7 +358,7 @@ class BenchSpec:
                        "system.measure_run.run_uri=${system.s3_base_directory}",
                        f"++system.measure_run.run_id={self.run_id}", f"++system.measure_run.sha={self.sha}",
                        f"++system.measure_run.output_file={self.run_dir / 'measurement.json'}"]
-        if self.mlsc_base_url and not self.openrouter:
+        if self.mlsc_base_url and self.uses_mlsc:
             values += [f"++mlsc.{step}.base_url={self.mlsc_base_url}" for step in
                        ("create_job", "start_llm", "stop_llm", "wait_first_litellm_job")]
         return values

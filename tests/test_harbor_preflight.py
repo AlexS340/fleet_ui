@@ -62,8 +62,8 @@ def probe(tmp_path, monkeypatch):
     script = Path(__file__).resolve().parents[1] / "src/fleet_console/compose/harbor_probe.py"
     check = runpy.run_path(str(script))["check_materialize"]
 
-    async def run():
-        return await check({"job_source": {"config": {}}})
+    async def run(*args):
+        return await check({"job_source": {"config": {}}}, *args)
 
     return run, job, dataset, first, second
 
@@ -133,3 +133,20 @@ async def test_form_shows_failed_task_and_blocks_start(user):
     await user.should_see("task-b: shared / [verifier.environment]")
     user.find(marker="accept-warnings").elements.pop().set_value(True)
     assert not user.find(marker="start-bench").elements.pop().enabled
+
+async def test_oracle_checks_the_job_loaded_by_harbor(probe):
+    run, job, dataset, _, valid = probe
+    dataset.task_names = [valid.name]
+    job.agents = [SimpleNamespace(name="oracle", model_name=None, import_path=None)]
+    job.verifier.env = {}
+    base = "http://litellm/v1"
+    assert await run("", base) == 1
+    job.verifier.env.update(JUDGE_MODEL="judge", JUDGE_BASE_URL=base)
+    with pytest.raises(ValueError, match="Укажите её ID"):
+        await run("", base)
+    assert await run("judge", base) == 1
+    with pytest.raises(ValueError, match="выбранного судью"):
+        await run("different", base)
+    job.agents[0].name = "terminus-2"
+    with pytest.raises(ValueError, match="агент oracle"):
+        await run("judge", base)

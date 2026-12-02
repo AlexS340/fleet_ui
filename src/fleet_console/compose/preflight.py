@@ -12,7 +12,7 @@ import yaml
 from fleet_console.compose.registry import Mapping, find_mapping
 from fleet_console.compose.spec import prefix_problem
 from fleet_console.connect.kube import KubeStatus
-from fleet_console.fleetref.profile import Profile
+from fleet_console.fleetref.profile import Profile, step_sections
 from fleet_console.models.compose import job_priority_problem
 from fleet_console.settings import KNOWN_ISSUES, SECRET_NAMES
 
@@ -108,24 +108,25 @@ def run_checks(
     issues: list[Issue],
     session_status: str | None = None,
     openrouter: bool = False,
+    oracle: bool = False,
     personal_key: bool = False,
     worktree_clean: bool = True,
     overlay_drift: list[str] | None = None,
 ) -> list[Check]:
     checks: list[Check] = []
-    names = [n for n in SECRET_NAMES if not (openrouter and n == "MLSC_TOKEN")]
+    names = [n for n in SECRET_NAMES if not ((openrouter or oracle) and n == "MLSC_TOKEN")]
     if openrouter:
         checks.append(Check("openrouter_key", "Личный ключ OpenRouter", "ok" if personal_key else "fail",
                             "задан" if personal_key else "Задайте ключ на странице «Настройки»"))
     missing = [n for n in names if not secrets.get(n)]
     checks.append(
         Check(
-            "secrets", "S3-креды" if openrouter else "MLSC_TOKEN и S3-креды", "fail" if missing else "ok",
+            "secrets", "S3-креды" if openrouter or oracle else "MLSC_TOKEN и S3-креды", "fail" if missing else "ok",
             "нет: " + ", ".join(missing) + " (secrets.env, профиль gcvmfleet в файле ключей S3 или окружение)" if missing else "есть",
         )
     )
     missing_permissions = kube.missing_permissions
-    if openrouter:
+    if openrouter or oracle:
         missing_permissions = [key for key in missing_permissions if key not in {
             "get configmaps -n vllm-proxy", "create pods/portforward -n vllm-proxy"}]
     if not kube.allowed:
@@ -139,10 +140,13 @@ def run_checks(
 
     steps_missing = [s for s in required_steps(own_model) if s not in profile.steps]
     if openrouter:
-        from fleet_console.fleetref.profile import step_sections
         required = [s for s in STEPS_COMMON if not s.startswith("mlsc.")]
         required += ["openrouter." + s for s in ("create_secret", "start_proxy", "check_model", "create_agent_limit", "stop")]
         steps_missing = sorted(set(required) - set(step_sections(resolved or {})))
+    if oracle and resolved is not None:
+        steps_missing = sorted(set(STEPS_COMMON) - {"mlsc.create_agent_limit"} - set(step_sections(resolved)))
+        if not isinstance(resolved.get("create_agent_limit"), dict):
+            steps_missing.append("create_agent_limit")
     if not profile.compatible:
         checks.append(Check("revision", "Ревизия fleet", "fail", "; ".join(profile.missing) or "несовместима"))
     elif steps_missing:
@@ -219,13 +223,13 @@ def run_checks(
             checks.append(Check("model_name", "served_model_name свободен", "fail", f"{model_name} уже поднят чужим прогоном — задайте суффикс"))
         else:
             checks.append(Check("model_name", "served_model_name свободен", "ok", model_name or "из рецепта"))
-    elif not openrouter:
+    elif not openrouter and not oracle:
         ok = session_status == "ready"
         checks.append(Check("session", "Сессия модели готова", "ok" if ok else "fail", session_status or "сессия не найдена"))
 
     for issue in issues:
         if not issue.feature and issue.matches(agent, recipe, dataset, profile.harbor_version):
             checks.append(Check(f"issue:{issue.id}", "Известная несовместимость", issue.level if issue.level in {"warn", "fail"} else "warn", issue.message))
-    if not openrouter:
+    if not openrouter and not oracle:
         checks.append(Check("quota", "Свободная квота GPU", "warn", "MLSC API квоту не отдаёт; смотрите занятые GPU в шапке"))
     return checks

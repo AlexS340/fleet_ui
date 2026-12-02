@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 import cluster_samples
+from fakes import resolve_oracle
 from fleet_console.compose import BenchSpec, Preview, SessionLink
 from fleet_console.fleetref.profile import CONFIGS_REL
 from fleet_console.models import SessionManager
@@ -88,11 +89,12 @@ class Harness:
                 data["experiment"]["jobs"] = int(_override(argv, "experiment.jobs") or 1)
                 data["system"]["measure_run"] = {"read_only": True}
                 data["system"]["s3_base_directory"] = _override(argv, "system.s3_base_directory") or f"s3://b/ns/{data['experiment']['model_name']}/{data['experiment']['run_id']}"
+                resolve_oracle(data, dict(b.split("=", 1) for a, b in zip(argv, argv[1:]) if a == "-o"))
                 return Result(argv, 1 if failed else 0, "" if failed else yaml.safe_dump(data, sort_keys=False), "Hydra: boom" if failed else "")
             steps = _steps(argv)
             stage = {
                 "system.materialize": "materialize", "mlsc.create_job": "create_job", "mlsc.start_llm": "start_llm",
-                "mlsc.check_llm_works": "check", "mlsc.create_agent_limit": "upload", "system.submitter_launch": "launch",
+                "mlsc.check_llm_works": "check", "mlsc.create_agent_limit": "upload", "create_agent_limit": "upload", "system.submitter_launch": "launch",
                 "system.requeue_failed": "requeue", "mlsc.stop_llm": "stop_llm", "system.measure_run": "measure",
             }[steps[0]]
             self.stages.append(stage)
@@ -717,3 +719,37 @@ async def test_poll_timeout_recovers_but_zero_replicas_requires_attention(h, mon
     await h.mgr._drive(run.id, h.spec(), h.mgr.plan_of(run).index("execute"), None, False)
     assert _status_text(h.mgr.get(run.id)) == "требует внимания · модель недоступна"
     assert h.store.open_bench_stage(run.id) is None
+
+@pytest.mark.parametrize("judge", ["", "GLM-5.3-Flash-atlas"])
+async def test_oracle_runs_without_model_lifecycle(h: Harness, judge: str):
+    from fleet_console.connect.gateway import cluster_base_url
+
+    h.submitter = "done"
+    h.settings.bench.requeue_rounds = 0
+    base = cluster_base_url(h.settings.cluster.litellm_gateway)
+    h.runner.on("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "curl",
+                stdout=json.dumps({"data": [{"id": judge or "other"}]}))
+    run = await h.start(recipe="oracle", agent="oracle", inference="oracle", model_name=judge,
+                        agents_per_replica=15, upstream=base if judge else "")
+    assert run.status == "done", run.error
+    assert run.model == "oracle" and run.preview["judge"] == judge
+    assert run.version_id is None and not run.own_model and not run.session_id
+    assert run.agent_limit == 15 and h.store.request(run.id)["gpu"] == 0
+    stages = h.mgr.stages(run.id)
+    assert [s.stage for s in stages] == plan(False, 0)
+    assert "main.run=[create_agent_limit," in next(s.command for s in stages if s.stage == "upload")
+    assert all("mlsc." not in s.command for s in stages)
+    assert all(meta["env"].get("MLSC_TOKEN") != "tok" for argv, meta in h.runner.calls if argv[:2] == ("uv", "run"))
+    lookups = [argv for argv, _ in h.runner.calls if argv[-1] == base + "/models"]
+    assert bool(lookups) == bool(judge)
+    from fleet_console.compose.reuse import imported_judge
+    assert imported_judge(yaml.safe_load((Path(run.dir) / "exp.yaml").read_text()), {}) == judge
+
+
+async def test_oracle_requires_available_judge(h: Harness):
+    from fleet_console.connect.gateway import cluster_base_url
+    h.runner.on("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "curl", stdout='{"data":[]}')
+    with pytest.raises(BenchError, match="отсутствует модель-судья"):
+        await h.start(recipe="oracle", agent="oracle", inference="oracle", model_name="absent",
+                      upstream=cluster_base_url(h.settings.cluster.litellm_gateway))
+    assert not h.store.benches()

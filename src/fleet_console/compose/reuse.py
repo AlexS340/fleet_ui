@@ -32,6 +32,17 @@ def dependencies(text: str) -> dict[str, bool]:
     return paths
 
 
+def imported_judge(document: dict, dataset: dict) -> str:
+    """Atlas задаёт судью в verifier.env датасета или эксперимента."""
+    model = ""
+    for config in (dataset, document):
+        env = (config.get("harbor_job") or {}).get("verifier", {}).get("env") or {}
+        model = env.get("JUDGE_MODEL", model)
+    if model == "${experiment.model_name}":
+        model = (document.get("experiment") or {}).get("model_name")
+    return model if isinstance(model, str) and "${" not in model else ""
+
+
 def preset_from_run(spec: BenchSpec, directory: Path, *, name: str, sha: str) -> Preset:
     """Собираем из исходных настроек, без resolved.yaml, ID, логов и адреса результатов."""
     exp = (directory / "exp.yaml").read_text(encoding="utf-8")
