@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from fleet_console.compose.sources import ORIGIN_TITLES
+from fleet_console.compose.sources import ORIGIN_TITLES, parse_defaults
 from fleet_console.fleetref.profile import CONFIGS_REL
 
 PACKAGE_RE = re.compile(r"^#\s*@package\s+(\S+)")
@@ -146,33 +146,6 @@ def candidates_of(text: str, package: str, origin: str, path: str) -> list[Candi
 
 
 # --- defaults в порядке Hydra ------------------------------------------------------
-
-
-def parse_defaults(text: str) -> list[tuple[str, str | None]] | None:
-    """[(путь группы/файла, пакет или None), …] из списка defaults; `_self_` — как ("_self_", None). Нет defaults — None."""
-    try:
-        data = yaml.safe_load(text) or {}
-    except yaml.YAMLError:
-        return None
-    if not isinstance(data, dict) or "defaults" not in data:
-        return None
-    out: list[tuple[str, str | None]] = []
-    for entry in data.get("defaults") or []:
-        if isinstance(entry, dict):
-            for key, value in entry.items():
-                if value in (None, "???"):
-                    continue
-                group, _, pkg = str(key).partition("@")
-                values = value if isinstance(value, list) else [value]
-                for v in values:
-                    out.append((f"{group}/{v}", pkg or None))
-        elif isinstance(entry, str):
-            if entry == "_self_":
-                out.append(("_self_", None))
-                continue
-            item, _, pkg = entry.partition("@")
-            out.append((item, pkg or None))
-    return out
 
 
 def _resolve_package(explicit: str | None, group: str, parent_package: str) -> str:

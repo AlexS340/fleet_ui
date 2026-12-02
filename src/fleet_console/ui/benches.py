@@ -16,7 +16,7 @@ import shutil
 from typing import Any
 from uuid import uuid4
 
-from nicegui import events, ui
+from nicegui import ui
 import yaml
 
 from fleet_console.auth import AccessDenied
@@ -49,8 +49,7 @@ from fleet_console.compose.task_issues import task_issue_checks
 from fleet_console.compose.provenance import Candidate, build_index, layers, lookup, tree_nodes, value_at
 from fleet_console.compose.registry import Mapping, bench_slug, group_tasks_roots, list_mappings, registry_choices
 from fleet_console.compose.task_resources import task_resources
-from fleet_console.compose.reuse import config_path, preset_from_run
-from fleet_console.compose.sources import defaults_of
+from fleet_console.compose.reuse import config_path, dependencies, preset_from_run
 from fleet_console.context import AppContext
 from fleet_console.fleetref.manager import PrepareError, ReadyRevision
 from fleet_console.fleetref.profile import CONFIGS_REL, list_groups
@@ -58,12 +57,13 @@ from fleet_console.connect import openrouter
 from fleet_console.models.compose import recipe_summary
 from fleet_console.observe.argo import TaskWorkflow, argo_ui_url, workflow_url
 from fleet_console.observe.s3 import S3Object, TaskResult, failed_selection, scan_results
-from fleet_console.presets import DatasetRef, Preset, compatibility, load_presets, personal_dir, save_personal
+from fleet_console.presets import DatasetRef, Execution, FleetRef, Preset, Resources, compatibility, load_presets, personal_dir, save_personal
 from fleet_console.runs import STAGE_TITLES, BenchError, dataset_of
 from fleet_console.settings import OVERLAY_DIR, PRESETS_DIR, scrub
 from fleet_console.store import BenchRun
 from fleet_console.store.db import LOCAL_OWNER
 from fleet_console.ui.common import JOB_PRIORITIES, JOB_PRIORITY_OVERRIDE, JOB_QUEUE_KEY, JOB_QUEUES, confirm_dialog, hint, job_options_select, set_job_priority_options, split_job_options, text_dialog
+from fleet_console.ui.config_upload import config_upload
 from fleet_console.ui.header import build_header
 from fleet_console.ui.local_datasets import local_panel
 
@@ -353,6 +353,7 @@ def _facts_table(rows: list[dict[str, str]]) -> ui.table:
 def _new_bench_dialog(
     ctx: AppContext, after, local: LocalDataset | None = None, *,
     revision: ReadyRevision | None = None, initial: Preset | None = None, source: BenchRun | None = None,
+    uploaded: str = "", session_id: str | None = None,
 ) -> None:  # noqa: C901 — форма целиком, чтобы состояние жило в замыкании
     if local is not None:
         local = ctx.user_dataset(local.id)
@@ -468,25 +469,68 @@ def _new_bench_dialog(
         accept.set_visibility(False)
         refresh_note = ui.label("Параметры запуска изменились. Обновите превью и preflight.").classes("text-sm text-warning")
         refresh_note.set_visibility(False)
+        def load_bundle(name: str, files: dict[str, str]) -> bool:
+            """Открыть отдельный черновик только после привязки всех обязательных файлов."""
+            ctx.access.require_admin()
+            if not dialog.value or not preview_button.enabled:
+                return False
+            document = yaml.safe_load(files["exp.yaml"])
+            members = {str(Path(rel).parent): Path(rel).stem for rel in dependencies(files["exp.yaml"])}
+            router = model_select.value == "openrouter"
+            session = ctx.access.session(model_select.value[len(SESSION_PREFIX):]) if is_session() else None
+            if ("openrouter" in members or members.get("mode") == "openrouter") and not router:
+                ui.notify("Сначала выберите OpenRouter и модель для этого эксперимента", type="negative")
+                return False
+            if "mlsc/model" in members and (router or session and session.recipe != members["mlsc/model"]):
+                ui.notify("Выберите источник модели, соответствующий mlsc/model в файле", type="negative")
+                return False
+            if router and not router_model.value:
+                ui.notify("Сначала выберите модель OpenRouter", type="negative")
+                return False
+            experiment = document.get("experiment") or {}
+            execution = document.get("execution") or {}
+            if not isinstance(experiment, dict) or not isinstance(execution, dict):
+                ui.notify("Секции experiment и execution должны быть словарями", type="negative")
+                return False
+            def positive(key, fallback):
+                value = experiment.get(key)
+                return value if type(value) is int and value > 0 else fallback
+
+            selected_recipe = str(model_select.value or "").removeprefix(OWN_MODEL_PREFIX)
+            limit = execution.get("task_limit", task_limit.value)
+            route = experiment.get("inference", inference.value)
+            overrides = [line.strip() for line in (extra.value or "").splitlines() if line.strip()]
+            if priority.value in JOB_PRIORITIES:
+                overrides.append(f"{JOB_PRIORITY_OVERRIDE}={priority.value}")
+            if queue.value in JOB_QUEUES:
+                overrides.append(f"++{JOB_QUEUE_KEY}={queue.value}")
+            try:
+                preset = Preset(
+                    name=Path(name).stem, fleet=FleetRef(ref=revision.info.sha),
+                    model="openrouter" if router else session.recipe if session else members.get("mlsc/model", selected_recipe),
+                    model_name=(router_model.value if router else model_name.value) or "",
+                    agent=members.get("harbor/agent", agent_select.value),
+                    dataset=members.get("harbor/dataset") or dataset_value(),
+                    resources=Resources(jobs=session.replicas if session else positive("jobs", jobs.value or 1),
+                                        agents_per_replica=positive("agents_per_replica", apr.value or 1)),
+                    execution=Execution(profile=members.get("execution", profile.value),
+                                        task_limit=limit if type(limit) is int or limit is None else task_limit.value,
+                                        repeats=positive("repeats", repeats.value or 1)),
+                    inference="openrouter" if router else route if route in ("litellm", "nginx") else inference.value,
+                    config_files=files, overrides=overrides,
+                )
+            except ValueError as exc:
+                ui.notify(str(exc), type="negative")
+                return False
+            with dialog.parent_slot:
+                _new_bench_dialog(ctx, after, revision=revision, initial=preset, uploaded=name, session_id=session.id if session else None)
+            dialog.close()
+            return True
+
         with ui.row().classes("gap-2 items-center"):
             preview_button = ui.button("Превью и preflight", on_click=lambda: rebuild()).props("unelevated no-caps")
             if admin:
-                file_input = ui.element("input").props('type=file accept=".yaml,.yml"').classes("hidden")
-                file_input.on("change", lambda e: load_experiment(e), js_handler="""async event => {
-                    const file = event.target.files[0];
-                    event.target.value = '';
-                    if (!file) return;
-                    if (file.size > 256 * 1024) return emit({error: 'Файл превышает 256 КиБ'});
-                    try {
-                        const text = new TextDecoder('utf-8', {fatal: true}).decode(await file.arrayBuffer());
-                        emit({name: file.name, text});
-                    } catch {
-                        emit({error: 'Не удалось прочитать YAML в кодировке UTF-8'});
-                    }
-                }""").mark("experiment-file")
-                upload_button = ui.button("Загрузить exp.yaml", icon="upload_file").props("flat no-caps")
-                upload_button.on("click", js_handler=f"() => document.getElementById('c{file_input.id}').click()")
-                upload_button.tooltip("Выберите параметры прогона и откройте YAML эксперимента на компьютере")
+                upload_button = config_upload(revision.worktree, OVERLAY_DIR, lambda: ctx.access.require_admin(), load_bundle)
             start_button = ui.button("Запустить", on_click=lambda: ask()).props("unelevated no-caps color=positive").mark("start-bench")
             start_button.disable()
             ui.button("Отмена", on_click=dialog.close).props("flat no-caps")
@@ -496,13 +540,12 @@ def _new_bench_dialog(
         # --- поведение
         def refresh_groups() -> None:
             """После «Сохранить в overlay»: новый член группы появляется в списках формы."""
-            fresh = merged_groups(revision)
-            agent_select.set_options({a: label_of("harbor/agent", a) for a in fresh.get("harbor/agent", [])}, value=agent_select.value)
+            groups.update(merged_groups(revision))
             registry.clear()
             registry.update(registry_datasets(revision))
-            dataset_select.set_options(dataset_options(fresh.get("harbor/dataset", [])), value=dataset_select.value)
             overlay.clear()
             overlay.update(overlay_members())
+            set_file_choices(setup.config_files if admin and setup and carry_files.value else {})
 
         def is_path_dataset() -> bool:
             return dataset_select.value == CUSTOM_DATASET or str(dataset_select.value or "") in registry
@@ -548,6 +591,8 @@ def _new_bench_dialog(
                 reload_models.enable()
                 loading_models = False
                 mark_model_config_changed()
+            if uploaded and dialog.value and router_model.value and draft.spec is None:
+                await rebuild()
 
         async def refresh_balance(owner: str) -> None:
             nonlocal loading_balance
@@ -588,7 +633,7 @@ def _new_bench_dialog(
             priority.set_visibility(bool(model_select.value) and not is_session() and not router)
             queue.set_visibility(bool(model_select.value) and not is_session() and not router)
             n = int(jobs.value or 1)
-            if model_select.value not in model_options:
+            if model_select.value not in model_select.options:
                 return
             if router:
                 gpu_label.set_text("OpenRouter · 0 GPU для инференса")
@@ -604,22 +649,40 @@ def _new_bench_dialog(
             gpu = recipe_summary(revision.worktree, recipe).get("gpu_per_instance") if recipe else None
             gpu_label.set_text(f"GPU: {n} × {gpu} = {n * gpu} · лимит агентов {n} × {int(apr.value or 1)} = {n * int(apr.value or 1)}" if gpu else f"лимит агентов {n * int(apr.value or 1)}")
 
+        def set_file_choices(files: dict[str, str]) -> dict[str, list[str]]:
+            available = {group: list(members) for group, members in groups.items()}
+            for rel in files:
+                group, _, filename = rel.rpartition("/")
+                if group and (member := Path(filename).stem) not in available.setdefault(group, []):
+                    available[group].append(member)
+            def choices(group):
+                return {member: label_of(group, member) if member in groups.get(group, []) else f"{member} (файл прогона)"
+                        for member in available.get(group, [])}
+            recipes = {OWN_MODEL_PREFIX + m: label for m, label in choices("mlsc/model").items()}
+            options = ((model_select, recipes | model_options), (agent_select, choices("harbor/agent")),
+                       (dataset_select, dataset_options(available.get("harbor/dataset", []))),
+                       (profile, choices("execution")))
+            for control, items in options:
+                control.set_options(items, value=control.value if control.value in items else None)
+            return available
+
         def fill_setup(preset: Preset, *, session_id: str | None = None, exact: bool = False) -> None:
             nonlocal setup, wanted_model
             setup = preset
+            local_groups = set_file_choices(preset.config_files if admin else {})
             key = SESSION_PREFIX + session_id if session_id else OWN_MODEL_PREFIX + preset.model
             if preset.inference == "openrouter":
                 key = "openrouter"
                 wanted_model = preset.model_name
                 router_model.set_value(wanted_model if wanted_model in router_model.options else None)
                 ui.timer(0, refresh_router, once=True)
-            problems = compatibility(preset, groups, revision.profile.steps, [])
+            problems = compatibility(preset, local_groups, revision.profile.steps, [])
             if session_id and key not in model_options:
                 problems.append("исходная сессия модели не готова или недоступна; выберите модель")
             preset_note.set_text("несовместим с ревизией: " + "; ".join(problems) if problems else f"Параметры из «{preset.name}» · fleet {preset.fleet.ref[:12]}")
             preset_note.classes(replace="text-xs whitespace-pre-wrap " + ("text-negative" if problems else "opacity-70"))
-            if key in model_options or exact:
-                model_select.set_value(key if key in model_options else None)
+            if key in model_select.options or exact:
+                model_select.set_value(key if key in model_select.options else None)
             model_name.set_value("" if preset.inference == "openrouter" else preset.model_name)
             if preset.agent in agent_select.options or exact:
                 agent_select.set_value(preset.agent if preset.agent in agent_select.options else None)
@@ -658,6 +721,7 @@ def _new_bench_dialog(
             preset = by_key.get(name or "")
             if preset is None:
                 setup = None
+                set_file_choices({})
                 carry_files.set_value(False)
                 carry_files.set_visibility(False)
                 preset_note.set_text("")
@@ -678,6 +742,16 @@ def _new_bench_dialog(
                 ui.notify(str(exc), type="negative", multi_line=True)
 
         def sync_manual_fields() -> None:
+            if setup:
+                files = setup.config_files if admin and carry_files.value else {}
+                set_file_choices(files)
+                # При повторном включении ручных YAML вернуть выбор групп, существующих лишь в черновике.
+                for control, group, member in ((model_select, "mlsc/model", setup.model),
+                                               (agent_select, "harbor/agent", setup.agent),
+                                               (dataset_select, "harbor/dataset", setup.dataset),
+                                               (profile, "execution", setup.execution.profile)):
+                    if control.value is None and isinstance(member, str) and f"{group}/{member}.yaml" in files:
+                        control.set_value(OWN_MODEL_PREFIX + member if control is model_select else member)
             frozen = bool(carry_files.value and setup and "exp.yaml" in setup.config_files)
             for element in (model_select, router_model, agent_select, dataset_select, custom_path, custom_benchmark, custom_mapping,
                             apr, task_limit, profile, inference, harbor_job_text):
@@ -702,7 +776,7 @@ def _new_bench_dialog(
             selected_personal = personal_by_key.get(preset_select.value)
             if selected_personal is not None and setup != selected_personal:
                 raise BenchError("Личный пресет ещё не применён; проверьте сообщение о подготовке ревизии")
-            if model_select.value not in model_options or agent_select.value not in agent_select.options or dataset_select.value not in dataset_select.options:
+            if model_select.value not in model_select.options or agent_select.value not in agent_select.options or dataset_select.value not in dataset_select.options:
                 raise BenchError("выберите модель, агента и датасет из списка")
             if not admin and (profile.value not in profile.options or inference.value not in {"litellm", "nginx"}
                               or (model_select.value != "openrouter" and not re.fullmatch(r"[A-Za-z0-9_.-]*", model_name.value or ""))):
@@ -769,67 +843,7 @@ def _new_bench_dialog(
                                 "uploaded_at": item.uploaded_at, "digest": item.digest} if item else {},
             )
 
-        async def load_experiment(event: events.GenericEventArguments) -> None:
-            ctx.access.require_admin()
-            if not dialog.value or not preview_button.enabled:
-                return
-            data = event.args
-            if not isinstance(data, dict):
-                return
-            if data.get("error"):
-                ui.notify(data["error"], type="negative")
-                return
-            name, content = data.get("name"), data.get("text")
-            if not isinstance(name, str) or Path(name).suffix.lower() not in {".yaml", ".yml"}:
-                ui.notify("Выберите файл .yaml или .yml", type="negative")
-                return
-            if not isinstance(content, str) or len(content.encode("utf-8")) > 256 * 1024:
-                ui.notify("Допустимый размер файла — до 256 КиБ", type="negative")
-                return
-            try:
-                document = yaml.safe_load(content)
-            except yaml.YAMLError as exc:
-                ui.notify(f"Ошибка YAML в {name}: {getattr(exc, 'problem', None) or exc}", type="negative")
-                return
-            if not isinstance(document, dict) or not isinstance(document.get("defaults"), list):
-                ui.notify("Выберите YAML эксперимента Fleet со списком defaults", type="negative")
-                return
-            members = dict(defaults_of(content))
-            if ("openrouter" in members or members.get("mode") == "openrouter") and model_select.value != "openrouter":
-                ui.notify("Сначала выберите OpenRouter и модель для этого эксперимента", type="negative")
-                return
-            if "mlsc/model" in members and (model_select.value == "openrouter" or
-                    is_session() and ctx.access.session(model_select.value[len(SESSION_PREFIX):]).recipe != members["mlsc/model"]):
-                ui.notify("Выберите источник модели, соответствующий mlsc/model в файле", type="negative")
-                return
-            choices = [(agent_select, "harbor/agent"), (dataset_select, "harbor/dataset"), (profile, "execution")]
-            if not is_session() and model_select.value != "openrouter":
-                choices.append((model_select, "mlsc/model"))
-            selected = []
-            for field, group in choices:
-                if group in members:
-                    value = OWN_MODEL_PREFIX + members[group] if group == "mlsc/model" else members[group]
-                    if value not in field.options:
-                        ui.notify(f"В выбранной ревизии нет {group}/{members[group]}", type="negative")
-                        return
-                    selected.append((field, value))
-            for field, value in selected:
-                field.set_value(value)
-            experiment = document.get("experiment")
-            if isinstance(experiment, dict):
-                for field, key in ((jobs, "jobs"), (apr, "agents_per_replica"), (repeats, "repeats")):
-                    if type(experiment.get(key)) is int and experiment[key] > 0 and not (field is jobs and is_session()):
-                        field.set_value(experiment[key])
-                if experiment.get("inference") in ("litellm", "nginx"):
-                    inference.set_value(experiment["inference"])
-            execution = document.get("execution")
-            if isinstance(execution, dict) and "task_limit" in execution:
-                limit = execution["task_limit"]
-                if limit is None or type(limit) is int and limit > 0:
-                    task_limit.set_value(limit)
-            await rebuild(uploaded_exp=(name, content))
-
-        async def rebuild(*, uploaded_exp: tuple[str, str] | None = None) -> None:
+        async def rebuild() -> None:
             """Черновик: exp.yaml → реестр → --print-config → превью и preflight."""
             nonlocal model_config_changed
             busy.set_visibility(True)
@@ -857,13 +871,6 @@ def _new_bench_dialog(
                     path.write_text(content, encoding="utf-8")
                 applied_files.clear()
                 applied_files.update(files)
-                if uploaded_exp is not None:
-                    ctx.access.require_admin()
-                    name, content = uploaded_exp
-                    spec.exp.write_text(content, encoding="utf-8")
-                    draft.manual = True
-                    draft.resolved = None
-                    ui.notify(f"Загружен {name}")
                 spec.write(force=not draft.manual and "exp.yaml" not in files)
                 draft.spec = spec
                 mappings, registry_errors = build_registry(spec.worktree, spec.overlay, spec.run_dir, include=visible_mapping)
@@ -931,7 +938,7 @@ def _new_bench_dialog(
                     rows = [{"k": k, "v": v} for k, v in draft.preview.rows()]
                     _facts_table(rows)
                 edits = manual_edits(draft.spec.run_dir, draft.spec.worktree, draft.spec.overlay, draft.spec.exp.read_text(encoding="utf-8")) if draft.spec else []
-                if draft.manual or edits:
+                if draft.manual or edits or "exp.yaml" in applied_files:
                     ui.label("ручные правки: " + (", ".join(name for name, _ in edits) or "exp.yaml")).classes("text-xs text-warning")
             fails, warns = summary(draft.checks)
             with checks_box:
@@ -1031,10 +1038,12 @@ def _new_bench_dialog(
         if initial is None and model_select.value == "openrouter":
             ui.timer(0, load_on_select, once=True)
         if initial is not None:
-            if not source:
+            if not source and not uploaded:
                 preset_select.value = next((key for key, p in personal_by_key.items() if p.name == initial.name), "")
-            fill_setup(initial, session_id=source.session_id if source else None, exact=True)
-            if source and model_select.value != "openrouter" and model_select.value and agent_select.value and dataset_select.value and profile.value:
+            fill_setup(initial, session_id=source.session_id if source else session_id, exact=True)
+            if uploaded:
+                preset_note.set_text(f"Загружен {uploaded}")
+            if (source or uploaded) and model_select.value != "openrouter" and model_select.value and agent_select.value and dataset_select.value and profile.value:
                 ui.timer(0, rebuild, once=True)
         refresh_gpu()
     dialog.open()

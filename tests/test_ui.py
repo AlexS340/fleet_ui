@@ -534,11 +534,11 @@ async def test_upload_experiment_from_run_form(user: User) -> None:
     revision = await ctx.manager.prepare("master")
     await user.open("/runs")
     user.find("Запустить бенч").click()
-    await user.should_see("Загрузить exp.yaml")
+    await user.should_see("Загрузить конфиги…")
     file = user.find(marker="experiment-file")
     text = BenchSpec("example", revision.worktree, ctx.paths.runs / "example", OVERLAY_DIR,
                      "glm", "terminus2", "cowork", jobs=2, agents_per_replica=3, repeats=4).exp_text()
-    file.trigger("change", {"name": "local.yml", "text": text})
+    file.trigger("change", {"files": [{"name": "local.yml", "text": text}]})
     await user.should_see("Загружен local.yml")
     await user.should_see("Что и где будет запущено")
     directory, = ctx.paths.runs.iterdir()
@@ -546,12 +546,79 @@ async def test_upload_experiment_from_run_form(user: User) -> None:
     spec = BenchSpec.from_json((directory / "spec.json").read_text())
     assert (spec.jobs, spec.agents_per_replica, spec.repeats) == (2, 3, 4)
     assert not ctx.store.benches()
-    file.trigger("change", {"name": "bad.yaml", "text": "experiment: ["})
+    user.find(marker="experiment-file").trigger("change", {"files": [{"name": "bad.yaml", "text": "experiment: ["}]})
     await user.should_see("Ошибка YAML в bad.yaml")
     assert (directory / "exp.yaml").read_text() == text
     user.find("Превью и preflight").click()
     await user.should_see("ручные правки: exp.yaml")
     assert (directory / "exp.yaml").read_text() == text
+
+
+@pytest.mark.parametrize("with_dataset", [True, False])
+async def test_import_run_local_groups_and_attach_missing_agent(user: User, with_dataset: bool) -> None:
+    from fleet_console.compose.reuse import preset_from_run
+
+    ctx = fakes.CTX
+    revision = await ctx.manager.prepare("master")
+    config_dir = revision.worktree / CONFIGS_REL
+    dataset = (config_dir / "harbor/dataset/cowork.yaml").read_text()
+    agent = (config_dir / "harbor/agent/terminus2.yaml").read_text()
+    root = BenchSpec("example", revision.worktree, ctx.paths.runs / "example", OVERLAY_DIR,
+                     "glm", "oracle", "atlas").exp_text()
+    await user.open("/runs")
+    user.find("Запустить бенч").click()
+    inputs = [{"name": "atlas-full.yaml", "text": root}]
+    if with_dataset:
+        inputs.insert(0, {"name": "atlas.yml", "text": dataset})
+    user.find(marker="experiment-file").trigger("change", {"files": inputs})
+    await user.should_see("Эксперимент · atlas-full.yaml")
+    await user.should_see("harbor/agent/oracle.yaml")
+    assert not next(iter(user.find("Собрать превью").elements)).enabled
+    assert not list(ctx.paths.runs.iterdir())
+    if not with_dataset:
+        user.find(marker="dependency-harbor/dataset/atlas.yaml").trigger(
+            "change", {"files": [{"name": "other-name.yml", "text": dataset}]})
+    user.find(marker="dependency-harbor/agent/oracle.yaml").trigger(
+        "change", {"files": [{"name": "oracle.yaml", "text": agent}]})
+    await user.should_not_see("Нужен файл")
+    user.find("Собрать превью").click()
+    await user.should_see("Preflight:")
+    directory, = ctx.paths.runs.iterdir()
+    spec = BenchSpec.from_json((directory / "spec.json").read_text())
+    assert (spec.agent, spec.dataset) == ("oracle", "atlas")
+    bundle = {"exp.yaml": root, "harbor/agent/oracle.yaml": agent, "harbor/dataset/atlas.yaml": dataset}
+    for path, content in bundle.items():
+        assert (directory / path).read_text() == content
+        assert not (config_dir / path).exists() and not (OVERLAY_DIR / path).exists()
+    saved = preset_from_run(spec, directory, name="repeat", sha=revision.info.sha)
+    assert saved.config_files["harbor/agent/oracle.yaml"] == agent
+    assert saved.config_files["harbor/dataset/atlas.yaml"] == dataset
+    assert not ctx.store.benches()
+
+
+async def test_upload_ambiguous_root_and_dependency(user: User) -> None:
+    ctx = fakes.CTX
+    revision = await ctx.manager.prepare("master")
+    await user.open("/runs")
+    user.find("Запустить бенч").click()
+    root = BenchSpec("r", revision.worktree, ctx.paths.runs / "r", OVERLAY_DIR, "glm", "shared", "shared").exp_text()
+    user.find(marker="experiment-file").trigger("change", {"files": [
+        {"name": "first.yaml", "text": root}, {"name": "second.yaml", "text": "defaults: [_self_]"},
+        {"name": "shared.yaml", "text": "kind: agent"}]})
+    await user.should_see("Корневой эксперимент")
+    _select(user, "Корневой эксперимент").set_value(0)
+    await user.should_see("Назначить файл")
+    options = sorted((s for s in user.find(kind=ui.select).elements if s.props.get("label") == "Назначить файл"), key=lambda s: s.id)
+    assert len(options) == 2
+    options[0].set_value(2)
+    user.find(marker="dependency-harbor/dataset/shared.yaml").trigger(
+        "change", {"files": [{"name": "shared.yaml", "text": "kind: dataset"}]})
+    await user.should_not_see("Назначить файл")
+    user.find("Собрать превью").click()
+    await user.should_see("Preflight:")
+    directory, = ctx.paths.runs.iterdir()
+    assert (directory / "harbor/agent/shared.yaml").read_text() == "kind: agent"
+    assert (directory / "harbor/dataset/shared.yaml").read_text() == "kind: dataset"
 
 
 async def test_benches_page_full_config_and_manual_edit(user: User) -> None:

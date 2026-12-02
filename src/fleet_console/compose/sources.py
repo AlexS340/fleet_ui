@@ -37,23 +37,42 @@ class SourceFile:
 ORIGIN_TITLES = {"run": "правка прогона", "fleet": "ревизия fleet", "overlay": "overlay сервиса"}
 
 
-def defaults_of(exp_text: str) -> list[tuple[str, str]]:
-    """(группа, член) из списка defaults exp.yaml, в порядке применения; `_self_` и `???` пропускаются."""
+def parse_defaults(text: str) -> list[tuple[str, str | None]] | None:
+    """[(путь группы/файла, пакет или None), …] из списка defaults; `_self_` — как ("_self_", None). Нет defaults — None."""
     try:
-        data = yaml.safe_load(exp_text) or {}
+        data = yaml.safe_load(text) or {}
     except yaml.YAMLError:
-        return []
-    out: list[tuple[str, str]] = []
-    for entry in data.get("defaults") or [] if isinstance(data, dict) else []:
+        return None
+    if not isinstance(data, dict) or "defaults" not in data:
+        return None
+    out: list[tuple[str, str | None]] = []
+    for entry in data.get("defaults") or []:
         if isinstance(entry, dict):
             for key, value in entry.items():
-                group = str(key).split("@", 1)[0]
-                if value not in (None, "???", "_self_"):
-                    out.append((group, str(value)))
-        elif isinstance(entry, str) and entry not in ("_self_", "???"):
-            group_path = entry.split("@", 1)[0]  # mlsc/common@mlsc → группа mlsc, член common
-            group, _, name = group_path.rpartition("/")
-            out.append((group, name))
+                if value in (None, "???"):
+                    continue
+                group, _, pkg = str(key).partition("@")
+                values = value if isinstance(value, list) else [value]
+                for v in values:
+                    out.append((f"{group}/{v}", pkg or None))
+        elif isinstance(entry, str):
+            if entry == "_self_":
+                out.append(("_self_", None))
+                continue
+            item, _, pkg = entry.partition("@")
+            out.append((item, pkg or None))
+    return out
+
+
+def defaults_of(exp_text: str) -> list[tuple[str, str]]:
+    """Прямые статические ссылки корневого эксперимента в порядке применения."""
+    out = []
+    for item, _ in parse_defaults(exp_text) or []:
+        name = item.removeprefix("optional ").removeprefix("override ").removeprefix("/")
+        if name in {"_self_", "???"} or "${" in name or name.startswith("/") or ".." in Path(name).parts:
+            continue
+        group, _, member = name.rpartition("/")
+        out.append((group, member))
     return out
 
 
