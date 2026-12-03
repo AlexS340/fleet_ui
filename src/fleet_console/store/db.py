@@ -309,6 +309,7 @@ class BenchRun:
     error: str = ""
     manual: int = 0  # ручные правки конфига в каталоге прогона
     retry_selection: str = ""  # снимок последних FAILED (путь в S3 → номер попытки)
+    wait_resource: int = 0
     failed_attempts: int | None = None
     requeues: int = 0  # сделано раундов requeue
     agent_limit: int | None = None  # последнее записанное значение файла лимита
@@ -376,7 +377,8 @@ class Store:
                 "session_version": "INTEGER NOT NULL DEFAULT 0", "role_managed": "INTEGER NOT NULL DEFAULT 0",
                 "pending_approval": "INTEGER NOT NULL DEFAULT 0",
             })
-            self._add_columns("bench_runs", {"retry_selection": "TEXT NOT NULL DEFAULT ''", "failed_attempts": "INTEGER"})
+            self._add_columns("bench_runs", {"retry_selection": "TEXT NOT NULL DEFAULT ''", "failed_attempts": "INTEGER",
+                                             "wait_resource": "INTEGER NOT NULL DEFAULT 0"})
             self._add_columns("events", {"actor_id": "TEXT NOT NULL DEFAULT ''"})
             self._add_columns("measurement_links", {"label": "TEXT NOT NULL DEFAULT ''"})
 

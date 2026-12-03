@@ -31,8 +31,9 @@ from fleet_console.compose.model_route import judge_availability, model_route_pr
 from fleet_console.compose.policy import check_gpu, private_root, supports_private_measure
 from fleet_console.compose.task_issues import task_issue_checks
 from fleet_console.connect import openrouter
-from fleet_console.runs import openrouter as proxy
+from fleet_console.runs import openrouter as proxy, resource_wait
 from fleet_console.connect.gateway import cluster_base_url, cluster_models, parse_target
+from fleet_console.control.mlsc import set_planned_state
 from fleet_console.control.runs import active_workflows
 from fleet_console.fleetref.profile import DUMMY_ENV
 from fleet_console.models import SessionManager
@@ -183,7 +184,7 @@ class BenchManager:
         if run.retry_selection:
             return (["prepare_retry"] + (["start_llm", "check"] if run.own_model else [])
                     + ["retry_limit", "launch", "execute"] + (["stop_llm"] if run.own_model else []) + ["measure"])
-        return plan(run.own_model, self.settings.bench.requeue_rounds)
+        return plan(run.own_model, 0 if run.wait_resource else self.settings.bench.requeue_rounds)
 
     def busy_sessions(self) -> set[str]:
         """Сессии, на которых идёт бенч: их таймер стоит, гасить без подтверждения нельзя."""
@@ -481,7 +482,7 @@ class BenchManager:
             worktree=str(spec.worktree), dir=str(spec.run_dir), recipe=spec.recipe, model="oracle" if spec.oracle else spec.effective_model or preview.model,
             agent=spec.agent, dataset=spec.dataset if isinstance(spec.dataset, str) else spec.dataset.model_dump_json(),
             jobs=spec.effective_jobs, agents_per_replica=spec.agents_per_replica, task_limit=spec.task_limit, inference=actual.inference,
-            session_id=spec.session.id if spec.session else None, stage="preflight", preview_json=preview.to_json(),
+            wait_resource=int(spec.wait_resource), session_id=spec.session.id if spec.session else None, stage="preflight", preview_json=preview.to_json(),
             version_id=spec.session.version_id if spec.session else None,
             owner_id=access.id if access else LOCAL_OWNER,
         )
@@ -500,6 +501,10 @@ class BenchManager:
             raise BenchError("Проверьте шлюз и личный ключ OpenRouter в настройках")
         if preview.run_id != spec.run_id:
             raise BenchError("Итоговый конфиг меняет ID прогона")
+        if spec.wait_resource and (not preview.gateway or
+                (system.get("submitter_launch") or {}).get("max_retries") != 0 or
+                (resolved.get("mlsc", {}).get("create_agent_limit") or {}).get("initial_limit") != 0):
+            raise BenchError("Для ожидания ресурса нужны шлюз модели, исходный лимит 0 и max_retries=0")
         if spec.reasoning_effort:
             catalog = await self.openrouter_catalog(owner) if spec.openrouter else {}
             levels, kinds, backend = self.reasoning_options(spec, resolved, catalog)
@@ -646,6 +651,33 @@ class BenchManager:
         self.store.event("bench_retry", run_id, "ok", run.stage)
         self._launch(run_id, spec, position(self.plan_of(run), run.stage, run.requeues))
         return self.get(run_id)
+
+    async def restore_waiting_plan(self, run_id: str, *, access: Access) -> None:
+        async with self._actions.setdefault(run_id, asyncio.Lock()):
+            run = access.run(run_id)
+            req = self.store.request(run_id)
+            if not (run.wait_resource and run.own_model and run.status == "running" and run.stage == "execute"
+                    and run.counters.get("waiting") and run.version_id and req and req["state"] == "reserved"):
+                raise BenchError("Для восстановления нужен ожидающий прогон с собственной версией и резервом")
+            cfg = await self._configuration()
+            version = mlsc.created_version(cfg, run.id, run.version_id)
+            state = (cfg.get("application_version_states") or {}).get(str(version)) or {}
+            if state.get("planned") != 0 or state.get("current") != 0:
+                raise BenchError("MLSC не подтвердил нулевой план и факт для версии прогона")
+            per = run.preview.get("gpu_per_instance")
+            if type(per) is not int or per < 1 or run.jobs * per > req["gpu"]:
+                raise BenchError("Резерва GPU недостаточно для исходного плана")
+            c = self.settings.cluster
+            pod = await self.mlsc_pod()
+            if access.run(run_id).status != "running":
+                raise BenchError("Прогон уже остановлен")
+            await set_planned_state(self.runner, c.mlsc_namespace, pod, c.mlsc_base_url,
+                                    self.secrets().get("MLSC_TOKEN", ""), version, run.jobs)
+            self.store.event("bench_resource", run_id, "ok", f"Отправлен план версии {version}: {run.jobs}")
+            verified = (await self._configuration()).get("application_version_states") or {}
+            if (verified.get(str(version)) or {}).get("planned") != run.jobs:
+                raise BenchError("Запрос отправлен, MLSC ещё не подтвердил новый план. Проверьте состояние версии")
+
 
     async def stop(self, run_id: str, reason: str = "по кнопке", *, access: Access | None = None) -> BenchRun:
         async with self._actions.setdefault(run_id, asyncio.Lock()):
@@ -989,6 +1021,8 @@ class BenchManager:
 
     async def _after(self, run_id: str, spec: BenchSpec, stage: str, ok: bool, *, skip_requeue: bool = False) -> bool:
         """Переход после стадии: version_id после create_job, счётчик requeue; False — прогон остановлен сбоем."""
+        if ok and stage == "materialize" and spec.wait_resource:
+            await asyncio.to_thread(resource_wait.expected_results, spec, self.s3_base(run_id))
         if ok and stage == "create_job":
             version_id = spec.read_version_id()
             if version_id is None:
@@ -1058,6 +1092,10 @@ class BenchManager:
         version_id = spec.session.version_id if spec.session else run.version_id
         if version_id is None:
             raise BenchError("В журнале нет версии MLSC для возобновления прогона")
+        if spec.wait_resource and stage == "execute":
+            if not spec.session and spec.read_version_id() != version_id:
+                raise BenchError("Версия MLSC в журнале и в файле прогона расходится")
+            return  # цикл проверяет связь и маршрут до любой новой выдачи
         planned, current = mlsc.replica_counts(await self._configuration(), version_id)
         if stage not in {"start_llm", "stop_llm"} and (planned, current) == (0, 0):
             raise BenchError(f"MLSC: версия {version_id} погашена; для стадии {stage} нужна активная модель")
@@ -1194,6 +1232,10 @@ class BenchManager:
         fresh = True  # первый снимок после launch, включая повтор в прежнем run_id
         last_limit = self.get(run_id).agent_limit
         try:
+            if spec.wait_resource and not self.get(run_id).retry_selection:
+                await resource_wait.execute(self, spec)
+                self.store.finish_bench_stage(stage_id, 0)
+                return True
             while True:
                 try:
                     snap = await self._snapshot(run_id, spec, fresh=fresh)

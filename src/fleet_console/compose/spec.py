@@ -115,11 +115,14 @@ class BenchSpec:
 
     upstream: str = ""
     instance_type: str = ""
+    wait_resource: bool = False
     reasoning_effort: str = ""
     reasoning_backend: str = ""
     reasoning_agents: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.wait_resource and not self.uses_mlsc:
+            raise ValueError("Ожидание ресурса доступно для модели MLSC")
         if self.oracle:
             if self.agent != "oracle" or self.session or self.jobs != 1 or self.agents_per_replica < 1:
                 raise ValueError("Для Oracle нужен агент oracle и положительный лимит параллельных задач")
@@ -376,6 +379,8 @@ class BenchSpec:
                 values.append(f"mlsc.served_model_name={self.effective_model}")
             if self.isolate_model:
                 values.append("experiment.model_name=${mlsc.served_model_name}")
+        if self.wait_resource:
+            values += ["++mlsc.create_agent_limit.initial_limit=0", "system.submitter_launch.max_retries=0"]
         if not self.uses_mlsc:
             values += [f"system.workflow_builder.model_label={self.result_model}",
                        f"system.submitter_launch.model_name={self.result_model}",

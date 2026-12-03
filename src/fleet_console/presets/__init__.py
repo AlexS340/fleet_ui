@@ -51,6 +51,7 @@ class Preset(BaseModel):
     fleet: FleetRef = Field(default_factory=FleetRef)
     model: str  # mlsc/model
     model_name: str = ""  # served_model_name поверх рецепта (суффикс против коллизий)
+    wait_resource: bool = False
     reasoning_effort: str = ""
     agent: str  # harbor/agent (ревизии или overlay)
     dataset: str | DatasetRef  # harbor/dataset по имени или путь + benchmark

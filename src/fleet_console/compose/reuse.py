@@ -96,7 +96,7 @@ def preset_from_run(spec: BenchSpec, directory: Path, *, name: str, sha: str) ->
             config_files[rel] = path.read_text(encoding="utf-8")
     return Preset(
         name=name, fleet=FleetRef(ref=sha), model=spec.recipe, model_name=spec.model_name, agent=spec.agent,
-        reasoning_effort=spec.reasoning_effort,
+        reasoning_effort=spec.reasoning_effort, wait_resource=spec.wait_resource,
         dataset=spec.dataset, inference=spec.inference, resources=Resources(
             jobs=spec.jobs, agents_per_replica=spec.agents_per_replica, instance_type=spec.instance_type),
         execution=Execution(profile=spec.profile, task_limit=spec.task_limit, repeats=spec.repeats), harbor_job=spec.harbor_job,

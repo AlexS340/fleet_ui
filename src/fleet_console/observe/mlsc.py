@@ -29,6 +29,7 @@ class Version:
     queue: str = ""
     image: str = ""
     last_deploy_error: str = ""
+    state_known: bool = True
 
     @property
     def gpu_per_instance(self) -> int | None:
@@ -75,6 +76,7 @@ def parse_versions(configuration: dict) -> dict[int, Version]:
             v.get("queue_name") or "",
             v.get("base_image") or "",
             str(v.get("last_deploy_error") or "").strip(),
+            all(state.get(key) is not None for key in ("current", "planned")),
         )
     return rows
 

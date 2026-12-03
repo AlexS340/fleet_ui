@@ -135,6 +135,8 @@ def _status_text(run: BenchRun) -> str:
         return f"{outcome} · неудачных попыток: {run.failed_attempts}"
     if run.status == "attention" and "Модель недоступна:" in run.error:
         return "требует внимания · модель недоступна"
+    if run.status == "running" and run.stage == "execute" and run.counters.get("waiting"):
+        return "ждёт ресурс · " + ("пауза не подтверждена" if "не подтверждена" in run.counters["waiting"] else "проверка выдачи")
     if run.status == "queued":
         return "в очереди"
     if run.status == "running" and run.stage == "check":
@@ -616,6 +618,7 @@ def _new_bench_dialog(
             dialog.close()
             return True
 
+        wait_resource = ui.checkbox("Ждать ресурс и продолжать")
         ordered_mode = ui.checkbox("Добавить в мою очередь прогонов", value=False)
         with ui.row().classes("gap-2 items-center"):
             preview_button = ui.button("Превью и preflight", on_click=lambda: rebuild()).props("unelevated no-caps")
@@ -726,6 +729,7 @@ def _new_bench_dialog(
             model_fields.set_visibility(not oracle.value)
             judge.set_visibility(oracle.value)
             agent_select.set_visibility(not oracle.value)
+            wait_resource.set_visibility(not router and not oracle.value)
             effort.set_visibility(not oracle.value)
             router_fields.set_visibility(router and not oracle.value)
             inference.set_visibility(not router and not oracle.value)
@@ -813,6 +817,7 @@ def _new_bench_dialog(
                 custom_benchmark.set_value(ref.benchmark)
                 custom_mapping.set_value(ref.mapping if ref.mapping in custom_mapping.options else "")
             jobs.set_value(preset.resources.jobs)
+            wait_resource.set_value(preset.wait_resource)
             saved_type = preset.resources.instance_type
             gpu_type.set_options(gpu_options if not saved_type or saved_type in gpu_types else
                                  {**gpu_options, saved_type: "Тип инстанса недоступен в ревизии"}, value=saved_type)
@@ -981,6 +986,7 @@ def _new_bench_dialog(
                 run_id=draft.run_id, worktree=revision.worktree, run_dir=ctx.paths.runs / draft.run_id, overlay=OVERLAY_DIR, recipe=recipe,
                 agent="oracle" if oracle.value else str(agent_select.value), dataset=dataset, jobs=1 if oracle.value or router else int(jobs.value or 1), agents_per_replica=int(apr.value or 1),
                 task_limit=int(task_limit.value) if task_limit.value else None, profile=str(profile.value or "production"), inference=route,
+                wait_resource=bool(wait_resource.value and not (oracle.value or router)),
                 upstream=upstream, repeats=int(attempts), model_name=selected_name, harbor_job=harbor_job, instance_type=selected_type,
                 private_s3_root=private_root(ctx.settings),
                 extra=tuple(overrides), pod=draft.spec.pod if draft.spec else "",
@@ -1184,6 +1190,8 @@ def _new_bench_dialog(
                 if ctx.guard.battery and not ctx.guard.battery.on_ac:
                     lines.append(f"Mac на батарее ({ctx.guard.battery.percent}%): подключите зарядку.")
 
+            if spec.wait_resource:
+                lines.append("При потере модели выдача приостановится. Console сохранит резерв и проверит модель коротким запросом перед продолжением.")
             ordered = bool(ordered_mode.value)
             if ordered:
                 lines.append("Прогон дождётся команды «Запустить очередь» и освобождения квоты.")
@@ -1217,6 +1225,7 @@ def _new_bench_dialog(
 
         for element in (oracle, agent_select, model_select, router_model):
             element.on_value_change(lambda _: reset_effort())
+        wait_resource.on_value_change(lambda _: mark_model_config_changed())
         effort.on_value_change(lambda _: mark_model_config_changed() if not busy.visible else None)
         preset_select.on_value_change(lambda e: apply_preset(e.value))
         dataset_select.on_value_change(lambda e: fill_from_registry(e.value))
@@ -1642,6 +1651,12 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
             if run.status == "queued":
                 ui.label("Ожидает свободной квоты. Ресурсы ещё не выделены.").classes("text-sm")
                 ui.button("Отменить заявку", on_click=lambda: do(ctx.benches.stop(run_id, access=ctx.access))).props("flat no-caps")
+            if (run.wait_resource and run.own_model and run.status == "running" and run.stage == "execute"
+                    and run.counters.get("waiting") and run.counters.get("planned") == 0):
+                ui.button("Восстановить план", on_click=lambda: confirm_dialog(
+                    "Восстановить план MLSC?", [f"Версия {run.version_id}, реплик: {run.jobs}. Используется резерв этого прогона."],
+                    lambda: ctx.benches.restore_waiting_plan(run.id, access=ctx.access), refresh,
+                )).props("flat no-caps")
             if show_stop:
                 ui.button("Остановить прогон", on_click=stop).props("flat no-caps color=negative")
             if run.status in ("attention", "failed", "stopped") and run.stage:
@@ -1692,7 +1707,7 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
         readiness, deploy_error = _run_mlsc(ctx, run, secrets)
         replicas.set_text(readiness)
         mlsc_error.set_text(deploy_error)
-        run_error.set_text(_error_text(run.error, secrets))
+        run_error.set_text(_error_text(run.error, secrets) or (run.counters.get("waiting", "") if run.status == "running" else ""))
         remaining = _remaining_resources(ctx, run)
         warning = "После завершения прогона остались ресурсы. " + ", ".join(remaining) if remaining else ""
         if run.status == "attention":
@@ -1722,7 +1737,7 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
         if detail_table.rows != rows:
             detail_table.update_rows(rows)
         show_stop = run.status in ("running", "stopping") or bool(remaining)
-        control_state = (run.status, run.stage, show_stop, run.version_id)
+        control_state = (run.status, run.stage, show_stop, run.version_id, bool(c.get("waiting")), c.get("planned") == 0)
         if last_controls is None:
             with actions:
                 controls(run, show_stop)
