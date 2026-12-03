@@ -70,6 +70,7 @@ async def test_two_accounts_and_shared_summary(user: User) -> None:
     assert ctx.store.draft_owner("alice-draft") == "alice"
     table = next(t for t in user.find(kind=ui.table).elements if t.row_key == "id" and t.columns[0]["name"] == "id")
     assert [r["id"] for r in table.rows] == ["alice-cowork"]
+    user.find("Локальные задачи").click()
     await user.should_see(marker="local-datasets")
     local = next(iter(user.find(marker="local-datasets").elements))
     assert [row["id"] for row in local.rows] == ["local-alice"]

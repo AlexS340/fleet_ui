@@ -101,6 +101,7 @@ async def test_confirmation_cancel_and_recheck(user: User, tmp_path: Path) -> No
     ctx = fakes.CTX
     item = ctx.local_datasets.import_folder(task(tmp_path), "Образец")
     await user.open("/runs")
+    user.find("Локальные задачи").click()
     user.find(marker="local-datasets").trigger("rowClick", [None, {"id": item.id}])
     user.find("Удалить набор").click()
     await user.should_see("Исходная папка и файлы в S3 сохранятся")

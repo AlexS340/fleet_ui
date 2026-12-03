@@ -281,7 +281,7 @@ def dataset_dialog(ctx: AppContext, item: LocalDataset, on_run, after) -> None:
 
 
 def local_panel(ctx: AppContext, on_run) -> None:
-    with ui.expansion("Локальные задачи", value=True).classes("w-full"):
+    with ui.expansion("Локальные задачи", icon="folder_open").classes("w-full").props("dense"):
         ui.label("Добавьте задачи с компьютера, отправьте в S3 и выберите их для прогона.").classes("text-sm opacity-70")
         ui.button("Добавить из папки", on_click=lambda: import_dialog(ctx, refresh)).props("flat no-caps").mark("local-add")
         ui.label("Клик по набору — отправить в S3 или перейти к запуску.").classes("text-xs opacity-60")

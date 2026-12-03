@@ -253,6 +253,7 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
             hint("Бенч — прогон задач датасета агентом на модели: от материализации до замера в Console.")
             ui.space()
             ui.button("Запустить бенч", on_click=lambda: _new_bench_dialog(ctx, render)).props("unelevated no-caps")
+        local_panel(ctx, lambda item: _new_bench_dialog(ctx, render, local=item))
         banner = ui.label().classes("w-full text-negative text-sm whitespace-pre-wrap break-words bench-run-banner")
         with ui.expansion("Фильтры", icon="filter_list").classes("w-full").props("dense") as filters:
             with ui.row().classes("w-full items-end gap-3"):
@@ -263,7 +264,7 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
                 since = ui.input("Начат с").props("type=datetime-local stack-label").classes("w-full sm:w-52")
                 until = ui.input("Начат по").props("type=datetime-local stack-label").classes("w-full sm:w-52")
                 reset = ui.button("Сбросить", on_click=lambda: reset_filters()).props("flat no-caps")
-        table = ui.table(columns=COLUMNS, rows=[], row_key="id").classes("w-full bench-runs").props("dense flat").mark("bench-runs")
+        table = ui.table(columns=COLUMNS, rows=[], row_key="id", pagination=10).classes("w-full bench-runs").props("dense flat").mark("bench-runs")
         table.add_slot("body-cell-status", RUN_STATUS_SLOT)
         table.on("rowClick", lambda e: _run_dialog(ctx, e.args[1]["id"], render))
         empty = ui.label("Прогонов ещё нет. «Запустить бенч» собирает exp.yaml из пресета, показывает превью и preflight, затем ведёт стадии fleet.").classes(
@@ -271,7 +272,6 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
         )
         no_matches = ui.label("По этим фильтрам прогонов нет.").classes("text-sm opacity-70")
         table_hint = ui.label("клик по строке — карточка прогона: что и где запущено, стадии с командами, логи, остановка и повтор").classes("text-xs opacity-60")
-        local_panel(ctx, lambda item: _new_bench_dialog(ctx, render, local=item))
 
     def render() -> None:
         access = ctx.access

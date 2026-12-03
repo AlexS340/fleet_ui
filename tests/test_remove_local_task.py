@@ -108,6 +108,7 @@ async def test_remove_task_confirmation_updates_dialog_and_table(user: User, tmp
     task(tmp_path, "second")
     item = ctx.local_datasets.import_folder(tmp_path, "Две задачи")
     await user.open("/runs")
+    user.find("Локальные задачи").click()
     user.find(marker="local-datasets").trigger("rowClick", [None, {"id": item.id}])
     user.find("Состав набора").click()
     select = user.find(marker="local-task").elements.pop()

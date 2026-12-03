@@ -159,6 +159,7 @@ async def test_import_dialog_links_missing_image_at_validation_and_save(user: Us
     missing = task_images.ImageIssue("Образ отсутствует в реестре", url, True)
     monkeypatch.setattr(task_images, "_probe", lambda *_: missing)
     await user.open("/runs")
+    user.find("Локальные задачи").click()
     user.find(marker="local-add").click()
     await user.should_see("Добавить локальные задачи")
     user.find(marker="local-folder").elements.pop().set_value(str(tmp_path))

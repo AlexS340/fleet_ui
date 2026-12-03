@@ -75,6 +75,7 @@ async def test_import_dialog_shows_all_author_hints(user: User, tmp_path, monkey
     monkeypatch.setattr(task_images, "_probe", lambda *_: task_images.ImageIssue("Реестр недоступен"))
     author_sample(tmp_path)
     await user.open("/runs")
+    user.find("Локальные задачи").click()
     user.find(marker="local-add").click()
     await user.should_see("Добавить локальные задачи")
     user.find(marker="local-folder").elements.pop().set_value(str(tmp_path))

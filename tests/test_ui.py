@@ -808,6 +808,7 @@ async def test_local_tasks_import_upload_and_run_form(user: User, tmp_path: Path
     fakes.CTX.runner.handlers.insert(0, (("aws", "s3", "cp"), fakes.Result((), 0, "uploaded")))
     await fakes.CTX.manager.prepare("master")
     await user.open("/runs")
+    user.find("Локальные задачи").click()
     user.find(marker="local-add").click()
     await user.should_see("Добавить локальные задачи")
     user.find(marker="local-folder").elements.pop().set_value(str(tmp_path / "missing"))

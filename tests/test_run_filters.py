@@ -40,6 +40,13 @@ async def test_filters_use_visible_history_before_row_limit(user: User) -> None:
     await user.open("/runs")
     table = user.find(marker="bench-runs").elements.pop()
     assert len(table.rows) == 50 and "shared" not in {r["id"] for r in table.rows}
+    assert table.pagination["rowsPerPage"] == 10
+    local_tasks = user.find("Локальные задачи", kind=ui.expansion).elements.pop()
+    assert local_tasks.id < table.id and not local_tasks.value
+    user.find("Локальные задачи").click()
+    user.find(marker="local-add").click()
+    await user.should_see("Добавить локальные задачи")
+    user.find("Закрыть", kind=ui.button).click()
     user.find("Фильтры").click()
     selects = {s.props["label"]: s for s in user.find(kind=ui.select).elements}
     owner, hidden = selects["Владелец"], selects["Скрыть статусы"]
