@@ -19,7 +19,7 @@ from fleet_console.models.compose import recipe_summary
 from fleet_console.observe.mlsc import Version
 from fleet_console.settings import scrub
 from fleet_console.store import Session
-from fleet_console.ui.common import JOB_PRIORITIES, JOB_PRIORITY_OVERRIDE, JOB_QUEUE_KEY, JOB_QUEUES, confirm_dialog, hint, job_options_select, split_job_options, text_dialog
+from fleet_console.ui.common import JOB_PRIORITIES, JOB_PRIORITY_OVERRIDE, JOB_QUEUE_KEY, JOB_QUEUES, confirm_dialog, hint, job_options_select, litellm_observation, split_job_options, text_dialog
 from fleet_console.ui.header import STATUS_COLORS, STATUS_WORDS, build_header
 
 GATEWAY_OPTIONS = {"litellm": "litellm — маршрут fleet по умолчанию", "nginx": "nginx — vllm-proxy"}
@@ -87,12 +87,15 @@ def _sessions_card(ctx: AppContext, session_id: str | None) -> None:
             "text-sm opacity-70"
         )
         mlsc_status = ui.label("Актуальный статус MLSC недоступен").classes("text-warning text-sm")
+        observed = ui.label().classes("text-sm break-all")
         ui.label("клик по строке — стадии, логи и управление сессией").classes("text-xs opacity-60")
 
     def render() -> None:
         mlsc_status.set_visibility(ctx.observer.current(ctx.observer.mlsc) is None)
         sessions = [(s, ctx.observer.active_model(s.id, s.version_id, since=s.stopped_at if not s.active else None))
                     for s in ctx.sessions.sessions() if ctx.access.allows(s)]
+        observed.set_text(litellm_observation(ctx.observer, None if ctx.access.admin else {s.model for s, _ in sessions if s.model}))
+        observed.set_visibility(bool(observed.text))
         sessions.sort(key=lambda item: not _live_conflict(*item))
         rows = []
         for s, v in sessions[:20]:
@@ -100,7 +103,7 @@ def _sessions_card(ctx: AppContext, session_id: str | None) -> None:
                 {
                     "id": s.id,
                     "model": s.model or s.recipe,
-                    "status": _status_text(s) + (" · версия MLSC ещё активна" if _live_conflict(s, v) else ""),
+                    "status": ("Журнал: " if ctx.observer.current(ctx.observer.mlsc) is None else "") + _status_text(s) + (" · версия MLSC ещё активна" if _live_conflict(s, v) else ""),
                     "replicas": f"{s.replicas} ({v.planned}/{v.current})" if v else f"{s.replicas} (—)",
                     "version": v.version_id if v else s.version_id if s.version_id is not None else "—",
                     "expires": _expires_text(s),
@@ -272,6 +275,8 @@ def _session_dialog(ctx: AppContext, session_id: str, after) -> None:
             ui.label(f"Локальный статус расходится с MLSC. Версия {v.version_id} ещё активна.").classes("text-negative text-sm")
         elif ctx.observer.current(ctx.observer.mlsc) is None:
             ui.label("Актуальный статус MLSC недоступен").classes("text-warning text-sm")
+            if evidence := litellm_observation(ctx.observer, {s.model}):
+                ui.label(evidence).classes("text-sm break-all")
         if s.error:
             ui.label(scrub(s.error, secrets)).classes("text-negative text-sm whitespace-pre-wrap")
         ui.label(f"каталог: {s.dir}").classes("text-xs opacity-60 break-all")

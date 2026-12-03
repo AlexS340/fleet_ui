@@ -34,9 +34,16 @@ async def test_stopped_session_shows_live_version_and_unavailable_mlsc(user: Use
     await user.should_see("Погасить")
 
     ctx.observer.mlsc.error = "MLSC offline"
+    ctx.observer.litellm.data = ({"GLM": 2}, 1)
     await user.open("/models/closed-with-model")
     await user.should_see("Актуальный статус MLSC недоступен")
     await user.should_not_see("Локальный статус расходится с MLSC")
+    await user.should_see("Ответили через туннели LiteLLM: GLM × 2")
+    await user.should_not_see("Погасить")
+    await user.open("/cluster")
+    await user.should_see("Актуальный статус MLSC недоступен")
+    await user.should_see("Ответили через туннели LiteLLM: GLM × 2")
+    await user.should_not_see("живых версий:")
 
 
 async def test_header_and_branches(user: User) -> None:

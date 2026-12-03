@@ -291,3 +291,17 @@ async def test_session_under_bench_is_paused_and_protected(h: Harness) -> None:
     with pytest.raises(SessionError, match="идёт бенч"):
         await h.mgr.stop(session.id)
     assert (await h.mgr.stop(session.id, force=True)).status == "stopped"
+
+async def test_control_rechecks_recorded_version_before_fleet(h: Harness) -> None:
+    session = await h.start()
+    spec = await h.mgr.spec(session)
+    spec.version_id_file.write_text("999")
+    prior = list(h.steps)
+    with pytest.raises(SessionError, match="version_id"):
+        await h.mgr.set_replicas(session.id, 2)
+    assert h.steps == prior
+    spec.version_id_file.write_text(str(session.version_id))
+    h.configuration["application_versions"].clear()
+    stopped = await h.mgr.stop(session.id)
+    assert stopped.status == "stopping" and "не подтвердила" in stopped.error
+    assert h.steps == prior

@@ -299,7 +299,7 @@ class SessionManager:
             self.store.release(session_id)
             return self.get(session_id)
         try:
-            ok = await self._stage(session_id, await self.spec(session), "stop")
+            ok = await self._stage(session_id, await self._control_spec(session), "stop")
             ok = ok and mlsc.is_stopped(await self._configuration(), session.version_id)
         except Exception as exc:
             self.store.update_session(session_id, error=str(exc))
@@ -319,6 +319,16 @@ class SessionManager:
         self.store.event("session_extend", session_id, "ok", f"+{minutes} мин")
         return self.get(session_id)
 
+    async def _control_spec(self, session: Session) -> SessionSpec:
+        spec = await self.spec(session)
+        if session.version_id is None or spec.read_version_id() != session.version_id:
+            raise SessionError("Файл version_id расходится с журналом сессии")
+        try:
+            mlsc.replica_counts(await self._configuration(), session.version_id)
+        except RuntimeError as exc:
+            raise SessionError(str(exc)) from exc
+        return spec
+
     async def set_replicas(self, session_id: str, count: int, *, access: Access | None = None) -> Session:
         async with self._actions.setdefault(session_id, asyncio.Lock()):
             return await self._set_replicas(session_id, count, access=access)
@@ -331,6 +341,7 @@ class SessionManager:
         session = access.session(session_id) if access else self.get(session_id)
         if session.version_id is None:
             raise SessionError("версия MLSC ещё не создана")
+        spec = await self._control_spec(session)
         if self.store.request(session_id):
             preview = from_resolved(yaml.safe_load((Path(session.dir) / "resolved.yaml").read_text()))
             try:
@@ -339,7 +350,7 @@ class SessionManager:
                 self.store.grow_reservation(session_id, gpu, self.settings.quotas)
             except (ValueError, TypeError) as exc:
                 raise SessionError(str(exc)) from exc
-        ok = await self._stage(session_id, await self.spec(session), "start_llm", jobs=count)
+        ok = await self._stage(session_id, spec, "start_llm", jobs=count)
         if ok:
             self.store.update_session(session_id, replicas=count, stage="")
         else:

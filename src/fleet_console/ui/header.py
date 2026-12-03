@@ -121,8 +121,10 @@ def _cluster_text(ctx: AppContext) -> str:
     parts = []
     if obs.runs.data is not None:
         parts.append(f"прогонов идёт: {sum(1 for r in obs.runs.data if r.active)}")
-    if obs.mlsc.data is not None:
+    if obs.current(obs.mlsc) is not None:
         parts.append(f"GPU: {sum(v.gpus or 0 for v in obs.mlsc.data)}")
+    elif obs.mlsc.error or obs.mlsc.at:
+        parts.append("GPU: неизвестно")
     return "Кластер" + (" · " + " · ".join(parts) if parts else "")
 
 

@@ -26,7 +26,7 @@ from fleet_console.compose import DatasetFetcher
 from fleet_console.compose.local_datasets import LocalDatasets
 from fleet_console.guard import SleepGuard, SleepReport
 from fleet_console.models import SessionManager
-from fleet_console.observe import ClusterObserver
+from fleet_console.observe import ClusterObserver, mlsc
 from fleet_console.observe.argo_history import ArgoHistory
 from fleet_console.runner import CommandError, Runner, SubprocessRunner
 from fleet_console.runs import BenchManager
@@ -205,15 +205,17 @@ class AppContext:
             await self.sessions.set_replicas(session.id, count)
             return f"planned={count}"
         bench = next((b for b in self.benches.runs() if b.own_model and b.version_id == version_id and self.store.request(b.id)), None)
-        if bench:
-            per_gpu = bench.preview.get("gpu_per_instance")
-            if type(per_gpu) is not int or count < 0:
-                raise ValueError("Неизвестно число GPU на реплику")
-            self.store.grow_reservation(bench.id, count * per_gpu, self.settings.quotas)
         c = self.settings.cluster
         try:
             token = self.observer.require_token()
             pod = await self.observer.mlsc_pod()
+            configuration = await mlsc.get_configuration(self.runner, c.mlsc_namespace, pod, c.mlsc_base_url, token)
+            mlsc.replica_counts(configuration, version_id)
+            if bench:
+                per_gpu = bench.preview.get("gpu_per_instance")
+                if type(per_gpu) is not int or count < 0:
+                    raise ValueError("Неизвестно число GPU на реплику")
+                self.store.grow_reservation(bench.id, count * per_gpu, self.settings.quotas)
             out = await set_planned_state(self.runner, c.mlsc_namespace, pod, c.mlsc_base_url, token, version_id, count)
         except (CommandError, RuntimeError) as exc:
             self.store.event("set_replicas", str(version_id), "error", str(exc))

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from fleet_console.observe import argo, mlsc, nginx, nodes, submitter
+from fleet_console.observe import argo, litellm, mlsc, nginx, nodes, submitter
 from fleet_console.runner import Runner
 from fleet_console.settings import Settings
 
@@ -38,6 +38,7 @@ class ClusterObserver:
         self.ready = ready  # опрашивать только при живом API-сервере
         self.runs = Source("Прогоны Argo")
         self.mlsc = Source("Модели MLSC")
+        self.litellm = Source("Реплики LiteLLM")
         self.nginx = Source("Шлюз nginx")
         self.submitter = Source("Сабмиттер")
         self.nodes = Source("Узлы пула")
@@ -79,13 +80,20 @@ class ClusterObserver:
         try:
             await asyncio.gather(
                 self._fill(self.runs, argo.list_runs(self.runner, self.settings.namespace)),
-                self._fill(self.mlsc, self._read_mlsc()),
+                self._refresh_models(),
                 self._fill(self.nginx, nginx.model_replicas(self.runner, c.mlsc_namespace, c.nginx_configmap, c.nginx_key)),
                 self._fill(self.submitter, submitter.list_runs(self.runner, self.settings.namespace, c.submitter_pod)),
                 self._fill(self.nodes, nodes.pool_status(self.runner, c.node_selector, self.settings.namespace)),
             )
         finally:
             self.busy = False
+
+    async def _refresh_models(self) -> None:
+        await self._fill(self.mlsc, self._read_mlsc())
+        if self.mlsc.error:
+            await self._fill(self.litellm, litellm.live_replicas(self.runner, self.settings))
+        else:
+            self.litellm = Source("Реплики LiteLLM")
 
     async def loop(self) -> None:
         while True:

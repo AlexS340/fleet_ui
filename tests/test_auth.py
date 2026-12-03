@@ -283,6 +283,22 @@ async def test_socket_guard_requires_matching_identity_and_room(user: User, monk
     assert not socket_allowed("alice", page.id, joined=True)
 
 
+async def test_litellm_fallback_shows_only_accessible_session_model(user: User) -> None:
+    await login(user.http_client, "alice")
+    await user.open("/models")
+    ctx = fakes.CTX
+    ctx.store.update_session("alice-model", model="alice-route")
+    ctx.observer.mlsc.error = "offline"
+    ctx.observer.litellm.data = ({"alice-route": 1, "private-other": 2}, 0)
+    for path in ("/models", "/cluster"):
+        await user.open(path)
+        await user.should_see("Ответили через туннели LiteLLM: alice-route × 1")
+        await user.should_not_see("private-other")
+    await login(user.http_client, "operator")
+    await user.open("/models")
+    await user.should_see("private-other × 2")
+
+
 async def test_cluster_history_is_admin_only(user: User) -> None:
     await login(user.http_client, "alice")
     await user.open("/cluster")

@@ -18,7 +18,7 @@ from fleet_console.observe.mlsc import console_run_id
 from fleet_console.observe.submitter import ROOT
 from fleet_console.settings import scrub
 from fleet_console.ui.argo_history import history_panel
-from fleet_console.ui.common import confirm_dialog, hint
+from fleet_console.ui.common import confirm_dialog, hint, litellm_observation
 from fleet_console.ui.header import build_header
 
 LINK_SLOT = '<q-td :props="props"><a :href="props.value" target="_blank" class="text-primary">Argo UI</a></q-td>'
@@ -157,7 +157,7 @@ async def cluster_page(ctx: AppContext) -> None:
         route.container.set_visibility(False)
 
     def render() -> None:
-        state["version"] = obs.version
+        state["version"] = (obs.version, obs.ready())
         _render_runs(runs, ctx, state["only_active"])
         _render_mlsc(mlsc, ctx)
         if ctx.access.admin:
@@ -166,7 +166,7 @@ async def cluster_page(ctx: AppContext) -> None:
         _render_nodes(nodes)
 
     def tick() -> None:
-        if obs.version != state["version"]:
+        if (obs.version, obs.ready()) != state["version"]:
             render()
         else:
             for card in cards:
@@ -224,8 +224,9 @@ def _render_runs(card: _Card, ctx: AppContext, only_active: bool) -> None:
 
 
 def _render_mlsc(card: _Card, ctx: AppContext) -> None:
-    if card.source.data is None:
-        card.render()
+    if ctx.observer.current(card.source) is None:
+        allowed = None if ctx.access.admin else {s.model for s in ctx.sessions.sessions() if ctx.access.allows(s)}
+        card.render(summary="Актуальный статус MLSC недоступен", note=litellm_observation(ctx.observer, allowed))
         return
     own = [o for o in ctx.store.own_runs().values() if ctx.access.allows(o)]
     versions = [v for v in card.source.data if ctx.access.admin or any(o.version_id == v.version_id for o in own)]
@@ -315,7 +316,7 @@ def _run_dialog(ctx: AppContext, row: dict, on_change) -> None:  # noqa: ANN001 
             _own_controls(ctx, dialog, own, row, on_change)
         else:
             ui.label("Чужой прогон: запущен не из сервиса. Усыновлённым можно управлять (с Ф2).").classes("text-sm opacity-80")
-            suggested = next((v.version_id for v in ctx.observer.mlsc.data or [] if run_id in v.application), None)
+            suggested = next((v.version_id for v in ctx.observer.current(ctx.observer.mlsc) or [] if run_id in v.application), None)
             version = ui.number("version_id MLSC (необязательно)", value=suggested, precision=0, min=0).classes("w-full")
             ui.label("version_id — в карточке «Модели MLSC» у версии, чьё приложение содержит run_id").classes("text-xs opacity-60")
             note = ui.input("Заметка").classes("w-full")
@@ -340,9 +341,8 @@ def _own_controls(ctx: AppContext, dialog: ui.dialog, own, row: dict, on_change)
     run_id = own.run_id
     bench = ctx.store.get_bench(run_id)
     shared = ctx.settings.auth.mode != "local"
-    version = next((v for v in ctx.observer.mlsc.data or [] if (
-        (not bench or bench.own_model) and v.version_id == own.version_id if shared else own.owns_version(v.version_id, v.application)
-    )), None)
+    version = next((v for v in ctx.observer.current(ctx.observer.mlsc) or []
+                    if (not bench or bench.own_model) and v.version_id == own.version_id), None)
     sub = next((s for s in ctx.observer.submitter.data or [] if s.run_id == run_id), None)
     adopted = _when(datetime.fromisoformat(own.adopted_at))
     facts = ["свой", f"усыновлён {adopted}", f"задач идёт {row.get('running', 0)}, в очереди {row.get('pending', 0)}"]
@@ -415,7 +415,7 @@ async def _owned_limit(ctx: AppContext, run_id: str, count: int):
 
 async def _owned_replicas(ctx: AppContext, run_id: str, version_id: int, count: int):
     own = ctx.access.require(ctx.store.get_run(run_id))
-    if ctx.settings.auth.mode != "local" and own.version_id != version_id:
+    if own.version_id != version_id:
         raise AccessDenied()
     return await ctx.set_replicas(version_id, count)
 
@@ -434,7 +434,7 @@ def _stop_dialog(ctx: AppContext, run_id: str, row: dict, version, on_change) ->
                 f"погасить модель: версия {version.version_id}, план {version.planned} × {version.gpu_per_instance or '?'} GPU = {gpu} GPU", value=True
             )
         else:
-            ui.label("Живой модели прогона в MLSC нет — гасить нечего.").classes("text-sm opacity-70")
+            ui.label("Активная версия MLSC для этого прогона не подтверждена.").classes("text-sm opacity-70")
         log = ui.label().classes("text-sm whitespace-pre-wrap font-mono")
 
         async def run() -> None:
@@ -446,6 +446,8 @@ def _stop_dialog(ctx: AppContext, run_id: str, row: dict, version, on_change) ->
                 on_change()
                 return
             version_id = version.version_id if version and stop_model and stop_model.value else None
+            if version_id is not None and ctx.store.get_run(run_id).version_id != version_id:
+                raise AccessDenied()
             report = await ctx.stop_own_run(run_id, version_id)
             lines = ["✓ " + s for s in report.steps] + ["✗ " + f for f in report.failed]
             log.set_text("\n".join(lines))

@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from nicegui import ui
 
 from fleet_console.models.compose import JOB_PRIORITIES_BY_QUEUE
+from fleet_console.observe import ClusterObserver
 from fleet_console.settings import scrub
 
 JOB_PRIORITY_OVERRIDE = "++mlsc.create_job.job.job_priority_class"
@@ -42,6 +43,21 @@ def split_job_options(overrides: list[str]) -> tuple[str, str, list[str]]:
         if value in allowed:
             remaining = [entry for entry in remaining if entry not in matches]
     return selected[0], selected[1], remaining
+
+
+def litellm_observation(observer: ClusterObserver, allowed: set[str] | None = None) -> str:
+    """Наблюдения по имени маршрута; сведения о версии и владельце даёт только MLSC."""
+    if observer.current(observer.mlsc) is not None or not observer.mlsc.error:
+        return ""
+    sample = observer.current(observer.litellm)
+    if sample is None:
+        return "Проверка реплик LiteLLM недоступна" if observer.litellm.error else ""
+    counts, missed = sample
+    rows = [f"{name} × {count}" for name, count in counts.items() if allowed is None or name in allowed]
+    text = "Ответили через туннели LiteLLM: " + ", ".join(rows) if rows else "Ответившие реплики LiteLLM не подтверждены"
+    if missed:
+        text += " · опрос неполный"
+    return text
 
 
 def hint(text: str) -> ui.icon:

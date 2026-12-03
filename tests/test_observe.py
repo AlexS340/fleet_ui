@@ -113,6 +113,30 @@ async def test_observer_without_token_and_pod_rediscovery() -> None:
     assert obs.model_version(41) is None
 
 
+async def test_live_replicas_require_registered_id_and_metrics_during_mlsc_outage():
+    fake = FakeRunner()
+    samples.install(fake)
+    fake.on("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "curl",
+            stdout='{"data":[{"id":"GLM"},{"id":"catalog-only"}]}')
+    base = "/api/v1/namespaces/litellm-argo/pods/tunnel-controller-"
+    fake.on("kubectl", "get", "--raw", base + "0:7500/proxy/api/proxy/tcp",
+            stdout='{"proxies":[{"status":"online","conf":{"remotePort":10001}},'
+                   '{"status":"online","conf":{"remotePort":10002}},{"status":"offline","conf":{"remotePort":10003}}]}')
+    fake.on("kubectl", "get", "--raw", base + "1:7500/proxy/api/proxy/tcp", stdout='{"proxies":[]}')
+    fake.on("kubectl", "get", "--raw", base + "0:10001/proxy/metrics",
+            stdout='vllm:num_requests_running{instance="a",model_name="GLM"} 0\n'
+                   'vllm:num_requests_running{instance="b",model_name="GLM"} 0\n')
+    fake.on("kubectl", "get", "--raw", base + "0:10002/proxy/metrics", stdout='vllm:num_requests_running{model_name="other"} 1')
+    obs = ClusterObserver(fake, Settings(), mlsc_token=lambda: None)
+    await obs.refresh()
+    assert obs.current(obs.mlsc) is None
+    assert obs.current(obs.litellm) == ({"GLM": 1}, 1)  # третий контроллер недоступен
+    assert all("10003/proxy/metrics" not in argv[-1] for argv, _ in fake.calls)
+    obs.mlsc_token = lambda: "token"
+    await obs.refresh()
+    assert obs.current(obs.litellm) is None and obs.model_version(41)
+
+
 def test_argo_tasks_parse_and_urls() -> None:
     tasks = argo.parse_tasks(samples.TASKS_TEXT)
     assert [t.task for t in tasks] == ["t1-0", "t2-0", "t3-0"]
