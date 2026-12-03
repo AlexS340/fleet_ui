@@ -1,19 +1,25 @@
 """Каталог, конфиги и жизненный цикл OpenRouter без сети и кластера."""
 
-from dataclasses import replace
+import asyncio
 import json
-from unittest.mock import AsyncMock, Mock
+import sys
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
+from test_benches import NS, RESOLVED_YAML, Harness, _override, _steps
 
 from fleet_console.compose import Preview
 from fleet_console.compose.reuse import preset_from_run
 from fleet_console.connect import openrouter as gateway
 from fleet_console.fleetref.profile import CONFIGS_REL
+from fleet_console.observe import ClusterObserver
 from fleet_console.runner import FakeRunner, Result, SubprocessRunner
+from fleet_console.runs import BenchManager
 from fleet_console.runs import openrouter as proxy
-from test_benches import Harness, RESOLVED_YAML, _steps
+from fleet_console.store import Store
 
 
 async def test_catalog_uses_stdin_and_reports_upstream_errors(monkeypatch):
@@ -88,9 +94,19 @@ async def test_cleanup_retries_after_partial_failure_and_checks_state(router):
     await proxy.stop(runner, spec)
     await proxy.stop(runner, spec)
     assert sum(argv[0] == "uv" for argv, _ in runner.calls) == 1
+    leftover = FakeRunner()
+    leftover.on("kubectl", "get", stdout=f"secret/or-tok-{spec.proxy_id}")
+    with pytest.raises(RuntimeError, match="Очистка OpenRouter"):
+        await proxy.stop(leftover, spec)
 
 
-async def test_openrouter_start_to_measure_across_two_waves(router, monkeypatch):
+async def detach_local_owner(spec, files):
+    script = ("from fleet_console.runs.proxy_lifetime import WaitForRelease; "
+              "import sys; WaitForRelease(directory=sys.argv[1]).run()")
+    return await SubprocessRunner().detach([sys.executable, "-c", script, str(spec.run_dir)], files=files)
+
+
+async def test_openrouter_start_to_measure_across_two_waves(router, monkeypatch, request):
     h, spec = router
     monkeypatch.delenv("OPENROUTER_URL", raising=False)
     from fleet_console.auth import Access, Identity
@@ -101,9 +117,19 @@ async def test_openrouter_start_to_measure_across_two_waves(router, monkeypatch)
     access = Access(h.store, Identity("alice"))
     h.mgr.openrouter_models = AsyncMock(return_value=[spec.model_name])
     h.settings.bench.requeue_rounds = 0
-    original = next(handler for prefix, handler in h.runner.handlers if prefix == ("uv", "run"))
-    launched = False
-    def fleet(argv):
+    spec = replace(spec, task_limit=2)
+    h.settings.results.private_s3_root = "s3://private/results"
+    resources = (f"deployment/or-px-{spec.proxy_id}", f"service/or-px-{spec.proxy_id}", f"secret/or-tok-{spec.proxy_id}")
+    state = spec.run_dir / "proxy.json"
+    resource_checks = []
+    def lookup(argv):
+        assert argv[2:5] == resources
+        resource_checks.append(state.exists())
+        return Result(argv, 0, "\n".join(resources) if state.exists() else "")
+
+    h.runner.on("kubectl", "get", resources[0], result=lookup)
+    original_fleet = next(handler for prefix, handler in h.runner.handlers if prefix == ("uv", "run"))
+    def execute(argv):
         if "--print-config" in argv:
             data = yaml.safe_load(RESOLVED_YAML)
             data.pop("mlsc")
@@ -112,55 +138,113 @@ async def test_openrouter_start_to_measure_across_two_waves(router, monkeypatch)
                                   "state_file": str(spec.run_dir / "proxy.json")}
             data["harbor_job"]["agents"][0]["model_name"] = "openai/" + spec.model_name
             data["system"]["measure_run"] = {"read_only": True}
+            data["system"]["s3_base_directory"] = _override(argv, "system.s3_base_directory")
             data["system"]["polar"] = {"topology": {"gateway": {"nodes": [
                 {"inference": {"base_url": f"http://or-px-{spec.proxy_id}.vllm-proxy:8000"}}]}}}
             return Result(argv, 0, yaml.safe_dump(data))
         if _steps(argv)[0] == "openrouter.create_agent_limit":
             return Result(argv, 0)
-        return original(argv)
-    h.runner.handlers.insert(0, (("uv", "run"), fleet))
-    async def start(*args):
-        nonlocal launched
-        assert not launched and args[-1] == "private-key"
-        launched = True
-    async def stop(*args):
-        nonlocal launched
-        assert h.submitter == "done" and h.argo_active == 0
-        launched = False
-    monkeypatch.setattr(proxy, "start", start)
-    monkeypatch.setattr(proxy, "stop", stop)
-    monkeypatch.setattr(proxy, "owner", lambda spec: Mock(alive=lambda: launched, log=spec.logs_dir / "proxy_owner.log"))
-    wave = 0
-    async def advance(_):
-        nonlocal wave
-        assert launched
-        wave += 1
-        h.argo_active = int(wave == 2)
-        if wave == 3:
+        steps = _steps(argv)
+        if steps == ["openrouter.stop"]:
+            state.unlink()
+            return Result(argv, 0)
+        if steps == ["system.measure_run"]:
+            assert not state.exists() and resource_checks[-1] is False and h.argo_active == 0
+            assert _override(argv, "++system.measure_run.read_only") == "true"
+            assert _override(argv, "system.s3_base_directory") == f"s3://private/results/{spec.result_model}/{spec.run_id}"
+            Path(_override(argv, "++system.measure_run.output_file")).write_text(json.dumps({
+                "sha": spec.sha, "run_id": spec.run_id, "results": [{"leaf": "birdsql/terminus-2", "planned": 2, "score": 50}]}))
+            return Result(argv, 0)
+        if steps == ["system.submitter_launch"] and h.submitter == "before_launch":
+            h.submitter = "alive"
+            h.argo_active = 1
+        result = original_fleet(argv)
+        if steps and steps[0] == "system.materialize":
+            (spec.out_dir / ".fleet/tasks.json").write_text(json.dumps([{"name": "task-1"}, {"name": "task-2"}]))
+        return result
+
+    h.runner.handlers.insert(0, (("uv", "run"), execute))
+    detach_stage = h.runner.detach
+    owners = []
+    async def detach(argv, *, cwd, files, env):
+        if _steps(argv) != proxy.OWNER_STEPS:
+            return await detach_stage(argv, cwd=cwd, files=files, env=env)
+        assert env["OPENROUTER_TOKEN"] == "private-key" and not state.exists()
+        state.write_text(json.dumps({"namespace": "vllm-proxy", "proxy_name": resources[0].split("/")[1],
+                                     "secret_name": resources[2].split("/")[1]}))
+        process = await detach_local_owner(spec, files)
+        owners.append(process.pid)
+        return process
+    monkeypatch.setattr(h.runner, "detach", detach)
+
+    # Между волнами submitter жив, в pending ещё одна задача, Argo уже не видит первую.
+    between_waves = asyncio.Event()
+    h.argo_active = 0
+    async def first_wave(_):
+        if h.argo_active:
+            h.argo_active = 0
+            return
+        between_waves.set()
+        await asyncio.Future()
+    first = h.mgr
+    first.sleep = first_wave
+
+    async def second_wave(_):
+        assert proxy.owner(spec).alive() and state.exists()
+        if h.argo_active:
+            h.argo_active = 0
             h.submitter = "done"
-        h.observer.runs.at = None
-    h.argo_active = 1
-    h.mgr.sleep = advance
-    run = await h.mgr.start(spec, ref="master", preview=Preview(), access=access)
-    h.mgr.openrouter_models.assert_awaited_once_with("alice")
-    await h.mgr.tasks[run.id]
+        else:
+            h.argo_active = 1
+
+    h.submitter = "before_launch"
+    def submitter(argv):
+        if h.submitter == "before_launch":
+            return Result(argv, 0, f"{spec.run_id}\t1\t2\t0\t0\t0\t0")
+        done = h.submitter == "done"
+        return Result(argv, 0, f"{spec.run_id}\t1\t{int(not done)}\t{int(not done)}\t{2 if done else 1}\t{int(not done)}\t0")
+    h.runner.handlers.insert(0, (("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "sh"), submitter))
+
+    request.addfinalizer((spec.run_dir / "proxy.release").touch)
+    run = await first.start(spec, ref="master", preview=Preview(), access=access)
+    first.openrouter_models.assert_awaited_once_with("alice")
+    await asyncio.wait_for(between_waves.wait(), timeout=10)
+    before = first.get(run.id)
+    assert before.stage == "execute" and before.counters["running"] == 0 and before.counters["queue"] == 1
+    assert tuple((await proxy.resources(h.runner, spec)).splitlines()) == resources
+    assert proxy.owner(spec).alive() and not (spec.run_dir / "proxy.release").exists()
+    first.tasks[run.id].cancel()
+    await asyncio.gather(first.tasks[run.id], return_exceptions=True)
+    h.store.close()
+    h.store = Store(h.paths.db)
+    h.sessions.store = h.store
+    h.observer = ClusterObserver(h.runner, h.settings, mlsc_token=lambda: "test")
+    h.mgr = BenchManager(h.store, h.runner, h.paths, h.settings, secrets=first.secrets, mlsc_pod=first.mlsc_pod,
+                         observer=h.observer, sessions=h.sessions, agent_limit=first.agent_limit,
+                         stop_tasks=first.stop_tasks, clock=first.clock, sleep=second_wave)
+    await h.mgr.resume()
+    await asyncio.wait_for(h.mgr.tasks[run.id], timeout=10)
     run = h.mgr.get(run.id)
     assert run.status == "done", run.error
     assert run.agent_limit == 1 and run.version_id is None and not run.own_model
-    assert wave == 3 and not launched and h.store.request(run.id)["gpu"] == 0
+    assert h.stages.count("launch") == 1
+    assert len(owners) == 1 and not proxy.owner(spec).alive() and not state.exists()
+    assert resource_checks == [False, True, False] and h.store.request(run.id)["state"] == "released"
+    assert h.store.request(run.id)["gpu"] == 0
     assert [s.stage for s in h.mgr.stages(run.id)] == [
-        "preflight", "materialize", "proxy_start", "upload", "launch", "execute", "proxy_stop", "measure"]
+        "preflight", "materialize", "proxy_start", "upload", "launch", "execute", "execute", "proxy_stop", "measure"]
+    summary, = h.store.measurements("alice")
+    assert json.loads(summary["results_json"])[0]["planned"] == 2 and not h.store.measurements("bob")
     assert all("private-key" not in str(meta) for argv, meta in h.runner.calls)
 
+
     from fleet_console.observe.s3 import S3Object
-    from test_benches import NS
 
     failed = "b/a/results/t1"
     monkeypatch.setattr(h.mgr, "s3_objects", AsyncMock(return_value=[S3Object(failed + "/try1/FAILED", 0, "")]))
-    h.runner.on("kubectl", "get", f"deployment/or-px-{spec.proxy_id}")
     h.runner.on("kubectl", "exec", "-i", "-n", NS)
     await h.mgr.retry_failed(run.id, {failed: 1})
-    await h.mgr.tasks[run.id]
+    await asyncio.wait_for(h.mgr.tasks[run.id], timeout=10)
     retried = h.mgr.get(run.id)
     assert retried.status == "done", retried.error
     assert [s.stage for s in h.mgr.stages(run.id)][-7:] == [
@@ -169,20 +253,13 @@ async def test_openrouter_start_to_measure_across_two_waves(router, monkeypatch)
 
 async def test_ready_owner_survives_manager_restart_until_release(router, monkeypatch):
     """Реальный отделённый процесс, который работает только с файлами tmp_path."""
-    import asyncio
-    import sys
-
     h, spec = router
     h.runner.on("kubectl", "get")
-    local = SubprocessRunner()
     launches = []
     async def detach(argv, *, cwd, files, env):
         launches.append(argv)
         assert env["OPENROUTER_TOKEN"] == "test-only" and "test-only" not in str(argv)
-        return await local.detach([sys.executable, "-c",
-                                   "from fleet_console.runs.proxy_lifetime import WaitForRelease;"
-                                   "import sys; WaitForRelease(directory=sys.argv[1]).run()", str(spec.run_dir)],
-                                  files=files)
+        return await detach_local_owner(spec, files)
     monkeypatch.setattr(h.runner, "detach", detach)
     try:
         await asyncio.wait_for(proxy.start(h.runner, spec, "test-only"), timeout=8)
