@@ -194,3 +194,26 @@ async def test_two_accounts_keep_separate_completed_measurements(h):
         rows = h.store.measurements(owner)
         assert len(rows) == 1 and rows[0]["run_id"] == run.id
         assert h.store.request(run.id)["state"] == "released"
+
+
+async def test_ordered_runs_wait_for_start_and_advance_on_completion(h):
+    h.settings.quotas = Quotas(user_runs=3, total_runs=3, user_gpus=24, total_gpus=24)
+    h.submitter = "done"
+    first, second = [draft(h, "alice") for _ in range(2)]
+    for spec, access in (first, second):
+        run = await h.mgr.start(spec, ref="master", preview=Preview(), access=access, ordered=True)
+        assert run.status == "queued"
+    await h.mgr.tick()
+    assert not h.mgr.tasks
+    # Независимый запуск того же пользователя не входит в его цепочку.
+    independent = await submit(h, *draft(h, "alice"))
+    await h.mgr.tasks[independent.id]
+    a, b = first[0].run_id, second[0].run_id
+    h.store.move_bench_queue("alice", b, -1)
+    h.store.start_bench_queue("alice", [b, a])
+    await h.mgr.dispatch()
+    assert h.mgr.get(b).status == "running" and h.mgr.get(a).status == "queued"
+    await h.mgr.tasks[b]
+    assert h.mgr.get(b).status == "done"
+    await h.mgr.tasks[a]
+    assert h.mgr.get(a).status == "done" and not h.store.bench_queue("alice")

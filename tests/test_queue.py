@@ -106,3 +106,42 @@ def test_crash_after_terminal_status_releases_reservation_on_next_admission(tmp_
     assert store.admit("waiting", Quotas())
     assert store.request("finished")["state"] == "released"
     store.close()
+
+
+def test_ordered_queue_restart_and_transfer(tmp_path):
+    path = tmp_path / "db"
+    store = Store(path)
+    for owner in ("alice", "bob"):
+        store.register_user(owner)
+    for key in ("first", "second", "third"):
+        run = BenchRun(key, "queued", "now", owner_id="alice")
+        assert store.enqueue(run, 0, key, ordered=True)
+    assert store.queued("bench") == []
+    assert not store.admit("first", Quotas())
+    with pytest.raises(ValueError):
+        store.move_bench_queue("bob", "second", -1)
+    store.move_bench_queue("alice", "second", -1)
+    with pytest.raises(ValueError):
+        store.start_bench_queue("alice", ["first", "second", "third"])
+    store.start_bench_queue("alice", ["second", "first", "third"])
+    store.close()
+    store = Store(path)
+    quota = Quotas(user_runs=3, total_runs=5)
+    assert store.queued("bench") == ["second"]
+    assert store.admit("second", quota)
+    assert not store.admit("first", quota)
+    store.update_bench("second", status="attention")
+    assert not store.admit("first", quota)
+    store.set_run_ownership("admin", "second", "bob", [])
+    assert not store.admit("first", quota)
+    assert [r["run_id"] for r in store.bench_queue("alice")] == ["first", "third"]
+    store.set_run_ownership("admin", "first", "bob", [])
+    assert store.get_bench("first").status == "stopped"
+    assert store.request("first")["state"] == "released"
+    assert not store.admit("third", quota)
+    # Обрыв после сохранения результата и перед освобождением резерва.
+    store.update_bench("second", status="done")
+    assert store.queued("bench") == ["third"]
+    assert store.admit("third", quota)
+    assert not store.admit("third", quota)
+    store.close()

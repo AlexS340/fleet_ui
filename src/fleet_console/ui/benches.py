@@ -136,7 +136,7 @@ def _status_text(run: BenchRun) -> str:
     if run.status == "attention" and "Модель недоступна:" in run.error:
         return "требует внимания · модель недоступна"
     if run.status == "queued":
-        return "в очереди · ждёт свободной квоты"
+        return "в очереди"
     if run.status == "running" and run.stage == "check":
         return "ждёт готовности модели"
     if run.status == "stopping":
@@ -256,6 +256,9 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
             ui.space()
             ui.button("Запустить бенч", on_click=lambda: _new_bench_dialog(ctx, render)).props("unelevated no-caps")
         local_panel(ctx, lambda item: _new_bench_dialog(ctx, render, local=item))
+        with ui.expansion("Моя очередь прогонов", icon="format_list_numbered").classes("w-full").props("dense") as queue_panel:
+            queue_rows = ui.column().classes("w-full gap-1")
+            queue_start = ui.button("Запустить очередь", on_click=lambda: confirm_queue()).props("unelevated no-caps").mark("start-queue")
         banner = ui.label().classes("w-full text-negative text-sm whitespace-pre-wrap break-words bench-run-banner")
         with ui.expansion("Фильтры", icon="filter_list").classes("w-full").props("dense") as filters:
             with ui.row().classes("w-full items-end gap-3"):
@@ -280,8 +283,52 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
         no_matches = ui.label("По этим фильтрам прогонов нет.").classes("text-sm opacity-70")
         table_hint = ui.label("клик по строке — карточка прогона: что и где запущено, стадии с командами, логи, остановка и повтор").classes("text-xs opacity-60")
 
+    last_queue = None
+
+    def move(run_id: str, step: int) -> None:
+        try:
+            ctx.store.move_bench_queue(ctx.access.id, run_id, step)
+        except ValueError as exc:
+            ui.notify(str(exc), type="warning")
+        render()
+
+    def confirm_queue() -> None:
+        held = [r["run_id"] for r in ctx.store.bench_queue(ctx.access.id) if not r["ready"]]
+
+        async def launch() -> None:
+            ctx.store.start_bench_queue(ctx.access.id, held)
+            await ctx.benches.dispatch(ordered_only=True)
+
+        confirm_dialog("Запустить очередь по порядку?", [f"{i}. {key}" for i, key in enumerate(held, 1)],
+                       launch, render, button="Да, запустить очередь")
+
     def render() -> None:
+        nonlocal last_queue
         access = ctx.access
+        ordered = ctx.store.bench_queue(access.id)
+        positions = {}
+        for index, row in enumerate(ordered, 1):
+            label = f"№{index} в очереди"
+            if row["state"] == "queued":
+                label += " · ожидает допуска" if row["ready"] else " · до запуска очереди"
+            positions[row["run_id"]] = label
+        if ordered != last_queue:
+            last_queue = ordered
+            queue_panel.set_visibility(bool(ordered))
+            queue_start.set_visibility(any(not row["ready"] for row in ordered))
+            queue_rows.clear()
+            with queue_rows:
+                for i, row in enumerate(ordered):
+                    key = row["run_id"]
+                    with ui.row().classes("w-full items-center gap-1"):
+                        ui.label(f"{i + 1}. {key}").classes("min-w-0 flex-1 break-all")
+                        for step, icon, label in ((-1, "arrow_upward", "Выше"), (1, "arrow_downward", "Ниже")):
+                            j = i + step
+                            if (row["state"] == "queued" and 0 <= j < len(ordered) and ordered[j]["state"] == "queued"
+                                    and ordered[j]["ready"] == row["ready"]):
+                                ui.button(icon=icon, on_click=lambda k=key, s=step: move(k, s)).props(
+                                    f'flat dense round aria-label="{label}"'
+                                ).tooltip(label)
         accessible = [r for r in ctx.benches.runs() if access.allows(r)]
         owners = {
             key: "Локальный владелец" if key == LOCAL_OWNER else key
@@ -311,7 +358,7 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
                     "author": "Локальный пользователь" if authors.get(r.id) == LOCAL_OWNER else authors.get(r.id, "—"),
                     "model": r.model or r.recipe,
                     "dataset": dataset_of(r) if isinstance(dataset_of(r), str) else dataset_of(r).label,
-                    "status": _status_text(r) + (" · активны ресурсы" if remaining[r.id] else ""),
+                    "status": " · ".join(filter(None, (_status_text(r), positions.get(r.id), "активны ресурсы" if remaining[r.id] else ""))),
                     "status_color": _status_color(r),
                     "replicas": replicas,
                     "failed_workflows": f"Сбои workflows: {c['failed']}" if c.get("failed") else "",
@@ -569,11 +616,13 @@ def _new_bench_dialog(
             dialog.close()
             return True
 
+        ordered_mode = ui.checkbox("Добавить в мою очередь прогонов", value=False)
         with ui.row().classes("gap-2 items-center"):
             preview_button = ui.button("Превью и preflight", on_click=lambda: rebuild()).props("unelevated no-caps")
             if admin:
                 upload_button = config_upload(revision.worktree, OVERLAY_DIR, lambda: ctx.access.require_admin(), load_bundle)
             start_button = ui.button("Запустить", on_click=lambda: ask()).props("unelevated no-caps color=positive").mark("start-bench")
+            ordered_mode.on_value_change(lambda e: start_button.set_text("В очередь" if e.value else "Запустить"))
             start_button.disable()
             ui.button("Отмена", on_click=dialog.close).props("flat no-caps")
             busy = ui.spinner(size="sm")
@@ -1135,6 +1184,10 @@ def _new_bench_dialog(
                 if ctx.guard.battery and not ctx.guard.battery.on_ac:
                     lines.append(f"Mac на батарее ({ctx.guard.battery.percent}%): подключите зарядку.")
 
+            ordered = bool(ordered_mode.value)
+            if ordered:
+                lines.append("Прогон дождётся команды «Запустить очередь» и освобождения квоты.")
+
             async def start() -> None:
                 if spec.dataset_source:
                     ctx.user_dataset(spec.dataset_source["id"])
@@ -1142,11 +1195,12 @@ def _new_bench_dialog(
                     if problem:
                         ui.notify(problem, type="negative")
                         return
-                run = await ctx.benches.start(spec, ref=revision.ref, preview=preview, access=ctx.access)
+                run = await ctx.benches.start(spec, ref=revision.ref, preview=preview, access=ctx.access, ordered=ordered)
                 dialog.close()
                 ui.notify(f"Заявка принята: {run.id} · {_status_text(run)}")
 
-            confirm_dialog("Запустить прогон?", lines, start, after, button="Да, запустить")
+            confirm_dialog("Добавить прогон в очередь?" if ordered else "Запустить прогон?", lines, start, after,
+                           button="Да, в очередь" if ordered else "Да, запустить")
 
         def discard_draft() -> None:
             """Форма закрыта без запуска: каталог черновика (exp.yaml, resolved.yaml) больше не нужен."""

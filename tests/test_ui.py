@@ -1082,3 +1082,33 @@ async def test_reasoning_from_preview_to_run_spec(user: User, monkeypatch):
     await user.should_see("Что и где будет запущено")
     assert _select(user, "Reasoning effort").value == "high"
     await user.should_not_see("Обновите превью и preflight")
+
+
+async def test_add_to_personal_queue_and_confirm_start(user: User) -> None:
+    from fleet_console.connect.kube import KubeStatus
+    from fleet_console.store.db import LOCAL_OWNER
+
+    ctx = fakes.CTX
+    ctx.kube_status = KubeStatus(context="internal", server="s", allowed=True, ready=True)
+    await ctx.manager.prepare("master")
+    await user.open("/runs")
+    user.find("Запустить бенч").click()
+    user.find("Превью и preflight").click()
+    await user.should_see("Что и где будет запущено")
+    user.find(marker="accept-warnings").elements.pop().set_value(True)
+    user.find("Добавить в мою очередь прогонов").click()
+    user.find(marker="start-bench").click()
+    await user.should_see("Добавить прогон в очередь?")
+    user.find("Да, в очередь").click()
+    await user.should_see("Заявка принята")
+    (entry,) = ctx.store.bench_queue(LOCAL_OWNER)
+    assert not entry["ready"] and not ctx.benches.tasks
+    user.find("Моя очередь прогонов").click()
+    user.find(marker="start-queue").click()
+    await user.should_see("Запустить очередь по порядку?")
+    user.find("Да, запустить очередь").click()
+    async with asyncio.timeout(3):
+        while entry["run_id"] not in ctx.benches.tasks:
+            await asyncio.sleep(0.01)
+    await ctx.benches.tasks[entry["run_id"]]
+    assert ctx.benches.get(entry["run_id"]).status == "done"

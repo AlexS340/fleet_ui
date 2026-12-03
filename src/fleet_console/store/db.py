@@ -69,6 +69,23 @@ CREATE TABLE IF NOT EXISTS requests (
     created_at TEXT NOT NULL,
     UNIQUE(owner_id, kind, request_key)
 );
+CREATE TABLE IF NOT EXISTS bench_queue (
+    run_id TEXT PRIMARY KEY REFERENCES requests(id),
+    owner_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    ready INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS bench_queue_order ON bench_queue(owner_id, position);
+CREATE TRIGGER IF NOT EXISTS bench_queue_release AFTER UPDATE OF state ON requests
+WHEN NEW.state='released' BEGIN
+    DELETE FROM bench_queue WHERE run_id=NEW.id;
+END;
+CREATE VIEW IF NOT EXISTS blocked_bench_queue AS
+SELECT q.run_id FROM bench_queue q WHERE q.ready=0 OR EXISTS (
+    SELECT 1 FROM bench_queue earlier JOIN bench_runs b ON b.id=earlier.run_id
+    WHERE earlier.owner_id=q.owner_id AND earlier.position<q.position AND earlier.ready=1
+      AND b.status NOT IN ('done','stopped','failed')
+);
 CREATE TABLE IF NOT EXISTS measurements (
     run_id TEXT PRIMARY KEY REFERENCES bench_runs(id),
     sha TEXT NOT NULL,
@@ -448,7 +465,7 @@ class Store:
 
     def migrate_owner(self, owner_id: str) -> None:
         with self.conn:
-            for table in ("runs", "sessions", "bench_runs", "drafts", "requests"):
+            for table in ("runs", "sessions", "bench_runs", "drafts", "requests", "bench_queue"):
                 self.conn.execute(f"UPDATE {table} SET owner_id = ? WHERE owner_id = ?", (owner_id, LOCAL_OWNER))
 
     def reserve_draft(self, draft_id: str, owner_id: str, sha: str = "") -> None:
@@ -479,7 +496,7 @@ class Store:
     def request_by_key(self, owner_id: str, kind: str, key: str):
         return self.conn.execute("SELECT * FROM requests WHERE owner_id=? AND kind=? AND request_key=?", (owner_id, kind, key)).fetchone()
 
-    def enqueue(self, obj: BenchRun | Session, gpu: int, request_key: str) -> bool:
+    def enqueue(self, obj: BenchRun | Session, gpu: int, request_key: str, *, ordered: bool = False) -> bool:
         """Заявка и объект фиксируются вместе, до любого внешнего действия."""
         kind = "bench" if isinstance(obj, BenchRun) else "session"
         table = "bench_runs" if kind == "bench" else "sessions"
@@ -494,10 +511,48 @@ class Store:
                 return False
             self.conn.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
                               [getattr(obj, c) for c in columns])
+            if ordered and kind == "bench":
+                self._append_bench_queue(obj.id, obj.owner_id)
             if kind == "bench":
                 self._adopt_run(obj.id, obj.version_id, obj.model, "запущен сервисом", obj.owner_id)
                 self.conn.execute("DELETE FROM drafts WHERE id=? AND owner_id=?", (obj.id, obj.owner_id))
         return True
+
+    def _append_bench_queue(self, run_id: str, owner: str) -> None:
+        self.conn.execute(
+            "INSERT INTO bench_queue(run_id, owner_id, position) SELECT ?, ?, COALESCE(MAX(position),0)+1 "
+            "FROM bench_queue WHERE owner_id=?", (run_id, owner, owner),
+        )
+
+    def bench_queue(self, owner: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT q.run_id, q.position, q.ready, r.state FROM bench_queue q JOIN requests r ON r.id=q.run_id "
+            "JOIN bench_runs b ON b.id=q.run_id WHERE q.owner_id=? AND b.owner_id=? "
+            "AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id=q.owner_id AND u.enabled=0) "
+            "ORDER BY q.ready DESC, q.position", (owner, owner),
+        ).fetchall()
+
+    def move_bench_queue(self, owner: str, run_id: str, step: int) -> None:
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            rows = [r for r in self.bench_queue(owner) if r["state"] == "queued"]
+            at = next((i for i, row in enumerate(rows) if row["run_id"] == run_id), None)
+            if at is None or step not in (-1, 1) or not 0 <= at + step < len(rows):
+                raise ValueError("Порядок очереди изменился. Обновите список")
+            first, second = rows[at], rows[at + step]
+            if first["ready"] != second["ready"]:
+                raise ValueError("Прогоны относятся к разным этапам очереди")
+            self.conn.executemany("UPDATE bench_queue SET position=? WHERE run_id=?", [
+                (second["position"], run_id), (first["position"], second["run_id"]),
+            ])
+
+    def start_bench_queue(self, owner: str, expected: list[str]) -> None:
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            held = [r["run_id"] for r in self.bench_queue(owner) if not r["ready"]]
+            if not expected or held != expected:
+                raise ValueError("Состав или порядок очереди изменился. Подтвердите текущий список")
+            self.conn.executemany("UPDATE bench_queue SET ready=1 WHERE run_id=?", [(key,) for key in held])
 
     def admit(self, request_id: str, quotas) -> bool:
         """Проверка обеих квот и резерв в одной SQLite write-транзакции, включая разные соединения."""
@@ -506,6 +561,8 @@ class Store:
             self._release_finished()
             request = self.request(request_id)
             if request is None or request["state"] != "queued":
+                return False
+            if self.conn.execute("SELECT 1 FROM blocked_bench_queue WHERE run_id=?", (request_id,)).fetchone():
                 return False
             user = self.user(request["owner_id"])
             if user and not user.enabled:
@@ -536,8 +593,11 @@ class Store:
             self.conn.execute(f"UPDATE {table} SET status=? WHERE id=?", (status, request_id))
             return True
 
-    def queued(self, kind: str) -> list[str]:
-        return [r["id"] for r in self.conn.execute("SELECT id FROM requests WHERE kind=? AND state='queued' ORDER BY created_at, rowid", (kind,))]
+    def queued(self, kind: str, *, ordered_only: bool = False) -> list[str]:
+        return [r["id"] for r in self.conn.execute(
+            "SELECT id FROM requests WHERE kind=? AND state='queued' AND id NOT IN (SELECT run_id FROM blocked_bench_queue) "
+            "AND (?=0 OR id IN (SELECT run_id FROM bench_queue)) ORDER BY created_at, rowid", (kind, ordered_only),
+        )]
 
     def _release_finished(self) -> None:
         """Восстановление после сбоя между сохранением терминального статуса и release.
@@ -755,6 +815,14 @@ class Store:
                 return
             self.conn.execute("UPDATE bench_runs SET owner_id=? WHERE id=?", (owner_id, run_id))
             self.conn.execute("UPDATE runs SET owner_id=? WHERE run_id=?", (owner_id, run_id))
+            if owner_id != old[0] and self.conn.execute(
+                "UPDATE requests SET state='released' WHERE id=? AND state='queued' "
+                "AND id IN (SELECT run_id FROM bench_queue)", (run_id,),
+            ).rowcount:
+                self.conn.execute(
+                    "UPDATE bench_runs SET status='stopped', stage='', finished_at=?, error=? WHERE id=?",
+                    (_now(), "Владелец изменён. Для запуска подтвердите новый прогон.", run_id),
+                )
             self.conn.execute("DELETE FROM run_coauthors WHERE run_id=?", (run_id,))
             self.conn.executemany("INSERT INTO run_coauthors VALUES (?, ?)", [(run_id, user_id) for user_id in authors])
             removed = {old[0], *old[1]} - {owner_id, *authors}

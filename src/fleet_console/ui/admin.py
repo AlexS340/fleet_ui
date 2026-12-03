@@ -176,6 +176,8 @@ def _runs_panel(ctx: AppContext, changed) -> None:
             ui.label("Владелец и соавторы видят прогон и замер и могут управлять прогоном. "
                      "При удалении участника старые ссылки на замер отзываются.").classes("text-sm")
             ui.label("Квота и сессия модели остаются за исходной заявкой.").classes("text-xs opacity-70")
+            if any(row["run_id"] == run_id and row["state"] == "queued" for row in ctx.store.bench_queue(current)):
+                ui.label("Смена владельца отменит ожидание в личной очереди. Новый владелец сможет повторить прогон.").classes("text-sm")
 
             def save() -> None:
                 try:

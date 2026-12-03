@@ -402,11 +402,11 @@ class BenchManager:
         return Check("harbor_tasks", "Состав задач Harbor", "ok", f"Проверено задач: {count}")
 
     # --- действия ------------------------------------------------------------
-    async def start(self, spec: BenchSpec, *, ref: str, preview: Preview, access: Access | None = None) -> BenchRun:
+    async def start(self, spec: BenchSpec, *, ref: str, preview: Preview, access: Access | None = None, ordered: bool = False) -> BenchRun:
         async with self._submit_lock:
-            return await self._submit(spec, ref=ref, preview=preview, access=access)
+            return await self._submit(spec, ref=ref, preview=preview, access=access, ordered=ordered)
 
-    async def _submit(self, spec: BenchSpec, *, ref: str, preview: Preview, access: Access | None) -> BenchRun:
+    async def _submit(self, spec: BenchSpec, *, ref: str, preview: Preview, access: Access | None, ordered: bool) -> BenchRun:
         existing = self.store.get_bench(spec.run_id)
         if existing is not None:
             if access:
@@ -485,10 +485,11 @@ class BenchManager:
             version_id=spec.session.version_id if spec.session else None,
             owner_id=access.id if access else LOCAL_OWNER,
         )
-        if not self.store.enqueue(run, gpu, spec.run_id):
+        if not self.store.enqueue(run, gpu, spec.run_id, ordered=ordered):
             return self.get(spec.run_id)
         self.store.event("bench_start", run.id, "ok", f"{run.model} × {spec.dataset_label} × {spec.agent}; {run.jobs} × {run.agents_per_replica}")
-        await self.dispatch()
+        if not ordered:
+            await self.dispatch()
         return self.get(run.id)
 
     async def _validate_resolved(self, spec: BenchSpec, resolved: dict, preview: Preview, owner: str) -> None:
@@ -526,9 +527,9 @@ class BenchManager:
         if failures := [c.detail for c in issues if c.level == "fail"]:
             raise BenchError("\n".join(failures))
 
-    async def dispatch(self) -> None:
+    async def dispatch(self, *, ordered_only: bool = False) -> None:
         async with self._dispatch_lock:
-            for run_id in self.store.queued("bench"):
+            for run_id in self.store.queued("bench", ordered_only=ordered_only):
                 run = self.get(run_id)
                 try:
                     spec = await self.spec_of(run)
@@ -656,6 +657,7 @@ class BenchManager:
         if run.status == "queued":
             self.store.update_bench(run_id, status="stopped", stage="", finished_at=_iso(self.clock()))
             self.store.release(run_id)
+            await self.dispatch(ordered_only=True)
             return self.get(run_id)
         self.store.update_bench(run_id, status="stopping", error="", attention_at=None)
         task = self.tasks.pop(run_id, None)
@@ -716,6 +718,7 @@ class BenchManager:
         self.store.event("bench_stop", run_id, "ok" if not failed else "error", reason + ("; " + "; ".join(failed) if failed else ""))
         if not failed:
             self.store.release(run_id)
+            await self.dispatch(ordered_only=True)
         return self.get(run_id)
 
     async def measure(self, run_id: str, *, access: Access | None = None) -> BenchRun:
@@ -980,6 +983,9 @@ class BenchManager:
             raise
         except Exception as exc:  # noqa: BLE001 — любая ошибка видна в карточке, а не в stderr сервиса
             self._fail(run_id, self.get(run_id).stage or "прогон", spec, str(exc))
+        finally:
+            if self.get(run_id).status in {"done", "failed"}:
+                await self.dispatch(ordered_only=True)
 
     async def _after(self, run_id: str, spec: BenchSpec, stage: str, ok: bool, *, skip_requeue: bool = False) -> bool:
         """Переход после стадии: version_id после create_job, счётчик requeue; False — прогон остановлен сбоем."""
