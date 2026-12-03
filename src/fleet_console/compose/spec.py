@@ -21,11 +21,28 @@ import yaml
 from fleet_console.fleetref.profile import CONFIGS_REL
 from fleet_console.fleetref.sync import fleet_argv
 from fleet_console.presets import DatasetRef
+from fleet_console.compose.preview import gpu_in
 
 SLUG_RE = re.compile(r"[^a-z0-9]+")
 LABEL_MAX = 63  # run_id — значение лейбла fleet/run-name
 PREFIX_MAX = 45  # как default_workflow_prefix fleet: generate_name workflow + суффиксы fleet и Argo
 PREFIX_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+
+
+def gpu_instance_types(worktree: Path) -> dict[str, int]:
+    """Допустимые имена инстансов MLSC и число GPU в закреплённой ревизии."""
+    path = worktree / CONFIGS_REL / "mlsc" / "intance_types.yaml"  # имя файла в Fleet
+    try:
+        catalog = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {}
+    types = {}
+    for name in catalog.values() if isinstance(catalog, dict) else ():
+        if isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9._-]+", name):
+            count = gpu_in(name)
+            if count:
+                types[name] = count
+    return types
 
 
 def workflow_prefix(benchmark: str) -> str:
@@ -96,6 +113,7 @@ class BenchSpec:
     repeats: int = 1
 
     upstream: str = ""
+    instance_type: str = ""
 
     def __post_init__(self) -> None:
         if self.oracle:
@@ -115,6 +133,20 @@ class BenchSpec:
     @property
     def uses_mlsc(self) -> bool:
         return not (self.openrouter or self.oracle)
+
+    def gpu_problem(self, resolved: dict) -> str:
+        if not self.instance_type or not self.uses_mlsc or self.session:
+            return ""
+        job = (resolved.get("mlsc") or {}).get("create_job", {}).get("job", {})
+        if job.get("instance_type_name") != self.instance_type:
+            return "Тип инстанса в итоговом конфиге расходится с полем «GPU на реплику»"
+        count = gpu_in(self.instance_type)
+        command = job.get("cmd")
+        if count and isinstance(command, str) and "vllm serve" in command:
+            tp = re.search(r"(?:^|\s)(?:--tensor-parallel-size|-tp)(?:\s+|=)(\d+)(?=\s|$)", command)
+            if tp and int(tp[1]) > count:
+                return f"В рецепте vLLM задан tensor-parallel-size={tp[1]}, выбрано GPU на реплику: {count}"
+        return ""
 
     @property
     def proxy_id(self) -> str:
@@ -326,6 +358,10 @@ class BenchSpec:
                            f"++harbor_job.verifier.env.JUDGE_BASE_URL={self.upstream}"]
         else:
             values.append(f"mlsc.version_id_file={self.version_id_file}")
+            if self.instance_type and not self.session:
+                if self.instance_type not in gpu_instance_types(self.worktree):
+                    raise ValueError("Число GPU на реплику отсутствует в каталоге типов инстансов ревизии")
+                values.append(f"mlsc.create_job.job.instance_type_name={self.instance_type}")
             if self.pod:
                 values.append(f"mlsc.pod_name={self.pod}")
             values.append(f"mlsc.create_job.job.application_name='fleet-console {self.run_id}'")

@@ -36,6 +36,7 @@ class DatasetRef(BaseModel):
 class Resources(BaseModel):
     jobs: int = Field(1, ge=1)  # реплики модели
     agents_per_replica: int = Field(1, ge=1)
+    instance_type: str = ""
 
 
 class Execution(BaseModel):

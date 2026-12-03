@@ -50,6 +50,7 @@ from fleet_console.compose.provenance import Candidate, build_index, layers, loo
 from fleet_console.compose.registry import Mapping, bench_slug, group_tasks_roots, list_mappings, materialize_root, registry_choices
 from fleet_console.compose.task_resources import task_resources
 from fleet_console.compose.reuse import config_path, dependencies, imported_judge, imported_overrides, limit_overrides, preset_from_run
+from fleet_console.compose.spec import gpu_instance_types
 from fleet_console.context import AppContext
 from fleet_console.fleetref.manager import PrepareError, ReadyRevision
 from fleet_console.fleetref.profile import CONFIGS_REL, list_groups
@@ -448,6 +449,9 @@ def _new_bench_dialog(
         local_note = ui.label().classes("text-sm break-all").mark("local-origin")
         with ui.row().classes("gap-3 flex-wrap items-end"):
             jobs = ui.number("Реплики", value=1, min=1, precision=0).classes("w-20")
+            gpu_types = gpu_instance_types(revision.worktree)
+            gpu_options = {"": "Из конфига"} | {name: f"{count} · {name}" for name, count in gpu_types.items()}
+            gpu_type = ui.select(gpu_options, value="", label="GPU на реплику").classes("w-48")
             apr = ui.number("Агентов на реплику", value=1, min=1, precision=0).classes("w-36")
             task_limit = ui.number("Лимит задач (пусто — все)", value=None, min=1, precision=0).classes("w-56")
             repeats = ui.number("Попыток на задачу", value=1, min=1, step=1).classes("w-36")
@@ -655,6 +659,7 @@ def _new_bench_dialog(
             router_fields.set_visibility(router and not oracle.value)
             inference.set_visibility(not router and not oracle.value)
             jobs.set_visibility(not router and not oracle.value)
+            gpu_type.set_visibility(not router and not oracle.value and not is_session())
             apr.props('label="Параллельных агентов"' if router or oracle.value else 'label="Агентов на реплику"')
             model_name.set_visibility(not is_session() and not router)
             priority.set_visibility(bool(model_select.value) and not is_session() and not router)
@@ -676,7 +681,13 @@ def _new_bench_dialog(
                 return
             jobs.enable()
             recipe = str(model_select.value or "")[len(OWN_MODEL_PREFIX):]
-            gpu = recipe_summary(revision.worktree, recipe).get("gpu_per_instance") if recipe else None
+            default_gpu = recipe_summary(revision.worktree, recipe).get("gpu_per_instance")
+            if draft.preview and draft.spec and draft.spec.recipe == recipe and not draft.spec.instance_type and not model_config_changed:
+                default_gpu = draft.preview.gpu_per_instance
+            default_label = f"{default_gpu} · из конфига" if default_gpu else "Из конфига"
+            if gpu_type.options[""] != default_label:
+                gpu_type.set_options({**gpu_type.options, "": default_label}, value=gpu_type.value)
+            gpu = gpu_types.get(gpu_type.value) or default_gpu
             gpu_label.set_text(f"GPU: {n} × {gpu} = {n * gpu} · лимит агентов {n} × {int(apr.value or 1)} = {n * int(apr.value or 1)}" if gpu else f"лимит агентов {n * int(apr.value or 1)}")
 
         def set_file_choices(files: dict[str, str]) -> dict[str, list[str]]:
@@ -731,6 +742,9 @@ def _new_bench_dialog(
                 custom_benchmark.set_value(ref.benchmark)
                 custom_mapping.set_value(ref.mapping if ref.mapping in custom_mapping.options else "")
             jobs.set_value(preset.resources.jobs)
+            saved_type = preset.resources.instance_type
+            gpu_type.set_options(gpu_options if not saved_type or saved_type in gpu_types else
+                                 {**gpu_options, saved_type: "Тип инстанса недоступен в ревизии"}, value=saved_type)
             apr.set_value(preset.resources.agents_per_replica)
             task_limit.set_value(preset.execution.task_limit)
             if preset.execution.profile in profile.options or exact:
@@ -868,6 +882,9 @@ def _new_bench_dialog(
                 session = ctx.benches.session_link(session_id)
                 recipe = session.recipe
                 selected_name = ""
+            selected_type = gpu_type.value if not (oracle.value or router or session) else ""
+            if selected_type and selected_type not in gpu_types:
+                raise BenchError("Выберите доступный тип инстанса для GPU на реплику")
             overrides = ([line.strip() for line in (extra.value or "").splitlines() if line.strip()] if admin
                          else split_job_options(setup.repeat_option()[1])[2] if setup else [])
             if not oracle.value and not router and not session and priority.value in JOB_PRIORITIES:
@@ -891,7 +908,7 @@ def _new_bench_dialog(
                 run_id=draft.run_id, worktree=revision.worktree, run_dir=ctx.paths.runs / draft.run_id, overlay=OVERLAY_DIR, recipe=recipe,
                 agent="oracle" if oracle.value else str(agent_select.value), dataset=dataset, jobs=1 if oracle.value or router else int(jobs.value or 1), agents_per_replica=int(apr.value or 1),
                 task_limit=int(task_limit.value) if task_limit.value else None, profile=str(profile.value or "production"), inference=route,
-                upstream=upstream, repeats=int(attempts), model_name=selected_name, harbor_job=harbor_job,
+                upstream=upstream, repeats=int(attempts), model_name=selected_name, harbor_job=harbor_job, instance_type=selected_type,
                 private_s3_root=private_root(ctx.settings),
                 extra=tuple(overrides), pod=draft.spec.pod if draft.spec else "",
                 session=session, preset=base_preset, sha=revision.info.sha,
@@ -962,6 +979,8 @@ def _new_bench_dialog(
                     draft.checks.append(Check("router_permissions", "Права прокси OpenRouter", "fail" if missing else "ok",
                                               ", ".join(missing) or "есть"))
                 if draft.resolved is not None:
+                    if problem := spec.gpu_problem(draft.resolved):
+                        draft.checks.append(Check("gpu_type", "GPU на реплику", "fail", problem))
                     problem = await model_route_problem(
                         spec, draft.resolved, draft.preview, ctx.benches.runner, ctx.settings, session_ready=session_status == "ready",
                     )
@@ -990,6 +1009,7 @@ def _new_bench_dialog(
             config_button.enable()
             if draft.manual and "exp.yaml" not in applied_files:
                 repeats.disable()
+            refresh_gpu()
             render_preview()
 
         def render_preview() -> None:
@@ -1093,11 +1113,11 @@ def _new_bench_dialog(
 
         preset_select.on_value_change(lambda e: apply_preset(e.value))
         dataset_select.on_value_change(lambda e: fill_from_registry(e.value))
-        for element in (oracle, model_select, dataset_select, jobs, apr):
+        for element in (oracle, model_select, dataset_select, jobs, gpu_type, apr):
             element.on_value_change(lambda _: refresh_gpu())
         model_select.on_value_change(lambda _: load_on_select())
         for element in (oracle, judge, model_select, router_model, model_name, priority, queue, extra, agent_select, dataset_select,
-                        custom_path, custom_benchmark, custom_mapping, jobs, apr, task_limit, repeats, profile, inference, harbor_job_text):
+                        custom_path, custom_benchmark, custom_mapping, jobs, gpu_type, apr, task_limit, repeats, profile, inference, harbor_job_text):
             element.on_value_change(lambda _: mark_model_config_changed())
         carry_files.on_value_change(lambda _: (sync_manual_fields(), mark_model_config_changed()))
         accept.on_value_change(lambda _: refresh_start())

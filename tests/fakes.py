@@ -218,6 +218,7 @@ def make_worktree(root: Path) -> Path:
         "harbor/dataset/cowork.yaml": "# @package _global_\n# Cowork bench v2.\nharbor_job:\n  datasets:\n    - path: ${system.datasets_root}/cowork/tasks\nharbor_dataset:\n  benchmark: cowork\n",
         "system/cluster.yaml": "# Стенд.\nnamespace: swe-bench-v2-20260308\n",
         "mlsc/common.yaml": "pod_name: litellm-noauth-abc\n",
+        "mlsc/intance_types.yaml": "gpu2: a100plus.2gpu.80vG.24C.364G\ngpu2b: a100plus.2gpu.80vG.24C.488G\n",
         "execution/production.yaml": "task_limit: null\n",
         "harbor/job/default.yaml": "harbor_job: {}\n",
         "harbor/source/composed.yaml": "harbor_source: {}\n",
@@ -266,10 +267,13 @@ def fake_fleet(argv: tuple[str, ...]) -> Result:
         exp = next((Path(arg) for arg in argv if Path(arg).name == "exp.yaml"), None)
         if exp is not None:
             experiment = yaml.safe_load(exp.read_text(encoding="utf-8"))["experiment"]
+            data["experiment"]["jobs"] = int(overrides.get("experiment.jobs", experiment.get("jobs", 1)))
             repeats = int(overrides.get("++experiment.repeats", experiment.get("repeats", 1)))
             data["experiment"]["repeats"] = repeats
             data["system"]["materialize"] = {"repeats": repeats}
         data["mlsc"]["create_job"]["job"]["job_priority_class"] = priority
+        if instance_type := overrides.get("mlsc.create_job.job.instance_type_name"):
+            data["mlsc"]["create_job"]["job"]["instance_type_name"] = instance_type
         data["mlsc"]["create_job"]["job"]["queue_name"] = overrides.get("++mlsc.create_job.job.queue_name", "gigacode")
         data["system"]["measure_run"] = {"read_only": True}
         data["system"]["s3_base_directory"] = overrides.get("system.s3_base_directory", f"s3://fake/runs/{data['experiment']['run_id']}")

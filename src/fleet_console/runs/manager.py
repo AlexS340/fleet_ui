@@ -480,6 +480,8 @@ class BenchManager:
             raise BenchError("Проверьте шлюз и личный ключ OpenRouter в настройках")
         if preview.run_id != spec.run_id:
             raise BenchError("Итоговый конфиг меняет ID прогона")
+        if problem := spec.gpu_problem(resolved):
+            raise BenchError(problem)
         if problem := await model_route_problem(spec, resolved, preview, self.runner, self.settings, session_ready=True):
             raise BenchError(problem)
         if spec.uses_mlsc and not spec.session and (problem := job_priority_problem(preview.queue, preview.job_priority)):

@@ -355,6 +355,7 @@ async def test_benches_page_form_preview_and_run(user: User) -> None:
     (draft_dir,) = fakes.CTX.paths.runs.iterdir()
     assert "job_priority_class=" not in (draft_dir / "overrides.txt").read_text()
     assert "queue_name=" not in (draft_dir / "overrides.txt").read_text()
+    assert "instance_type_name=" not in (draft_dir / "overrides.txt").read_text()
     await user.should_see("CPU и память задачи")
     await user.should_see("Оценка недоступна")  # в тестовой ревизии нет билдера DinD
     await user.should_see("Preflight: ✗ 0 · ⚠")
@@ -368,6 +369,10 @@ async def test_benches_page_form_preview_and_run(user: User) -> None:
     user.find("Превью и preflight").click()
     await user.should_see("задайте целое число от 1")
     repeats.set_value(3)
+    instance_type = "a100plus.2gpu.80vG.24C.488G"
+    _select(user, "GPU на реплику").set_value(instance_type)
+    numbers["Реплики"].set_value(2)
+    await user.should_see("GPU: 2 × 2 = 4")
     extra = next(e for e in user.find(kind=ui.textarea).elements if e.props.get("label", "").startswith("overrides fleet"))
     extra.set_value("harbor_job.agents.0.model_name=openai/Other")
     user.find("Превью и preflight").click()
@@ -393,6 +398,7 @@ async def test_benches_page_form_preview_and_run(user: User) -> None:
     await user.should_not_see("Обновите превью и preflight")
     preview = {r["k"]: r["v"] for t in user.find(kind=ui.table).elements for r in t.rows if "k" in r}
     assert preview["Приоритет джобы"] == "shared-low"
+    assert preview["GPU"] == f"2 × {instance_type} = 4 GPU"
     assert preview["Попыток на задачу"] == "3"
     assert "очередь shared" in preview["Модель"]
     user.find(marker="accept-warnings").elements.pop().set_value(True)
@@ -411,7 +417,9 @@ async def test_benches_page_form_preview_and_run(user: User) -> None:
     assert [s.stage for s in stages] == ["preflight", "materialize", "create_job", "start_llm", "check", "upload", "launch", "execute", "stop_llm", "measure"]
     assert "++mlsc.create_job.job.job_priority_class=shared-low" in stages[2].command
     assert "++mlsc.create_job.job.queue_name=shared" in stages[2].command
-    assert fakes.CTX.store.get_run(run.id) is not None and run.preview["gpu_per_instance"] == 8 and run.preview["tasks_total"] is None
+    assert fakes.CTX.store.get_run(run.id) is not None and run.preview["gpu_per_instance"] == 2 and run.preview["tasks_total"] is None
+    assert fakes.CTX.store.request(run.id)["gpu"] == 4
+    assert f"mlsc.create_job.job.instance_type_name={instance_type}" in stages[2].command
     exp = (fakes.CTX.paths.runs / run.id / "exp.yaml").read_text()
     assert "harbor/dataset: cowork" in exp and "task_limit: 3" in exp and (fakes.CTX.paths.runs / run.id / "resolved.yaml").exists()
     assert "  repeats: 3" in exp

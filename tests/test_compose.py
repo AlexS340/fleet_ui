@@ -27,6 +27,7 @@ from fleet_console.compose import (
     validate_yaml,
 )
 from fleet_console.compose.preview import Preview
+from fleet_console.compose.reuse import preset_from_run
 from fleet_console.connect.kube import KubeStatus
 from fleet_console.fleetref.profile import CONFIGS_REL, Profile
 from fleet_console.presets import DatasetRef
@@ -85,6 +86,27 @@ def test_bench_id_fits_k8s_label() -> None:
     assert make_bench_id("qwen36-birdsql-smoke", T0) != make_bench_id("qwen36-birdsql-smoke", T0)
     long = make_bench_id("Очень длинное имя " + "x" * 80, T0)
     assert len(long) <= 63 and "-20261021-120000-" in long and long.startswith("x")
+
+
+def test_gpu_type_from_revision_and_preset(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    sku = "a100plus.2gpu.80vG.24C.488G"
+    spec = spec_for(tmp_path, instance_type=sku)
+    table = spec.worktree / CONFIGS_REL / "mlsc/intance_types.yaml"
+    table.write_text(f"gpu2b: {sku}\nbad: bad.3gpu=bad\n")
+    spec.write()
+    assert BenchSpec.from_json(spec.to_json()).instance_type == sku
+    assert preset_from_run(spec, spec.run_dir, name="mine", sha=spec.sha).resources.instance_type == sku
+    job = {"instance_type_name": sku, "cmd": "serve -- vllm serve my-model --tensor-parallel-size 8"}
+    resolved = {"mlsc": {"create_job": {"job": job}}}
+    assert "tensor-parallel-size=8" in spec.gpu_problem(resolved)
+    job["cmd"] = "serve -- vllm serve my-model -tp 2"
+    assert not spec.gpu_problem(resolved)
+    job["instance_type_name"] = "a100plus.8gpu"
+    assert "расходится" in spec.gpu_problem(resolved)
+    with pytest.raises(ValueError, match="каталоге"):
+        replace(spec, instance_type="bad.3gpu=bad").service_overrides()
 
 
 def test_exp_yaml_overrides_and_argv(tmp_path: Path) -> None:
