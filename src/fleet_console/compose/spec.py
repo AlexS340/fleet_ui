@@ -30,6 +30,15 @@ PREFIX_MAX = 45  # как default_workflow_prefix fleet: generate_name workflow 
 PREFIX_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 
 
+def mlsc_url_overrides(base_url: str) -> list[str]:
+    """Fleet присоединяет путь API с начальным слешем к адресу из настроек Console."""
+    if not base_url:
+        return []
+    base = base_url.rstrip("/")
+    return [f"++mlsc.{step}.base_url={base}" for step in
+            ("create_job", "start_llm", "stop_llm", "wait_first_litellm_job")]
+
+
 def gpu_instance_types(worktree: Path) -> dict[str, int]:
     """Допустимые имена инстансов MLSC и число GPU в закреплённой ревизии."""
     path = worktree / CONFIGS_REL / "mlsc" / "intance_types.yaml"  # имя файла в Fleet
@@ -404,9 +413,8 @@ class BenchSpec:
                        "system.measure_run.run_uri=${system.s3_base_directory}",
                        f"++system.measure_run.run_id={self.run_id}", f"++system.measure_run.sha={self.sha}",
                        f"++system.measure_run.output_file={self.run_dir / 'measurement.json'}"]
-        if self.mlsc_base_url and self.uses_mlsc:
-            values += [f"++mlsc.{step}.base_url={self.mlsc_base_url}" for step in
-                       ("create_job", "start_llm", "stop_llm", "wait_first_litellm_job")]
+        if self.uses_mlsc:
+            values.extend(mlsc_url_overrides(self.mlsc_base_url))
         return values
 
     def overrides(self, steps: list[str]) -> list[str]:

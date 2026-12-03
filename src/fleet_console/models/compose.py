@@ -18,7 +18,7 @@ import yaml
 
 from fleet_console.fleetref.profile import CONFIGS_REL
 from fleet_console.fleetref.sync import fleet_argv
-from fleet_console.compose.spec import make_bench_id
+from fleet_console.compose.spec import make_bench_id, mlsc_url_overrides
 
 OVERLAY_TEMPLATE = Path(__file__).resolve().parents[3] / "overlay" / "configs" / "console_model.yaml"
 CONFIG_NAME = "console_model.yaml"
@@ -41,11 +41,6 @@ def job_priority_problem(queue: str, priority: str) -> str:
     if allowed and priority and priority not in allowed:
         return f"Очередь {queue} не принимает приоритет {priority}. Допустимые: {', '.join(allowed)}."
     return ""
-
-
-def mlsc_url_overrides(base_url: str) -> list[str]:
-    return [f"++mlsc.{step}.base_url={base_url}" for step in
-            ("create_job", "start_llm", "stop_llm", "wait_first_litellm_job")] if base_url else []
 
 
 def make_run_id(model_name: str, now: datetime) -> str:

@@ -988,7 +988,7 @@ def _new_bench_dialog(
                 task_limit=int(task_limit.value) if task_limit.value else None, profile=str(profile.value or "production"), inference=route,
                 wait_resource=bool(wait_resource.value and not (oracle.value or router)),
                 upstream=upstream, repeats=int(attempts), model_name=selected_name, harbor_job=harbor_job, instance_type=selected_type,
-                private_s3_root=private_root(ctx.settings),
+                private_s3_root=private_root(ctx.settings), mlsc_base_url=ctx.settings.cluster.mlsc_base_url,
                 extra=tuple(overrides), pod=draft.spec.pod if draft.spec else "",
                 session=session, preset=base_preset, sha=revision.info.sha,
                 dataset_source={"id": item.id, "source": item.source, "imported_at": item.imported_at, "s3_uri": item.s3_uri,

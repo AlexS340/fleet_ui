@@ -360,6 +360,8 @@ async def test_benches_page_form_preview_and_run(user: User) -> None:
     assert " · образ fleet-vllm:0.24.0 · очередь gigacode · поднимет сервис" in preview["Модель"]
     assert preview["Приоритет джобы"] == "medium"
     (draft_dir,) = fakes.CTX.paths.runs.iterdir()
+    mlsc_base = fakes.CTX.settings.cluster.mlsc_base_url.rstrip("/")
+    assert f"++mlsc.create_job.base_url={mlsc_base}" in (draft_dir / "overrides.txt").read_text().splitlines()
     assert "job_priority_class=" not in (draft_dir / "overrides.txt").read_text()
     assert "queue_name=" not in (draft_dir / "overrides.txt").read_text()
     assert "instance_type_name=" not in (draft_dir / "overrides.txt").read_text()
