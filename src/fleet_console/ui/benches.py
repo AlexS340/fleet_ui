@@ -50,6 +50,7 @@ from fleet_console.compose.provenance import Candidate, build_index, layers, loo
 from fleet_console.compose.registry import Mapping, bench_slug, group_tasks_roots, list_mappings, materialize_root, registry_choices
 from fleet_console.compose.task_resources import task_resources
 from fleet_console.compose.reuse import config_path, dependencies, imported_judge, imported_overrides, limit_overrides, preset_from_run
+from fleet_console.compose import reasoning
 from fleet_console.compose.spec import gpu_instance_types
 from fleet_console.context import AppContext
 from fleet_console.fleetref.manager import PrepareError, ReadyRevision
@@ -437,6 +438,9 @@ def _new_bench_dialog(
             agent_select = ui.select({a: label_of("harbor/agent", a) for a in agents}, value=agents[0] if agents else None, label="Агент · harbor/agent", with_input=True).classes(
                 "flex-1 min-w-[16rem]"
             )
+            effort = ui.select({"": "По умолчанию"}, value="", label="Reasoning effort").classes("w-44")
+            effort.props('hint="Уровни после превью"')
+            effort.disable()
             datasets = groups.get("harbor/dataset", [])
             dataset_select = ui.select(
                 dataset_options(datasets), value=datasets[0] if datasets else next(iter(registry), CUSTOM_DATASET), label="Датасет · группа или реестр", with_input=True
@@ -592,12 +596,14 @@ def _new_bench_dialog(
             return str(model_select.value or "").startswith(SESSION_PREFIX)
 
         catalog_time = None
+        router_catalog = {}
+        wanted_effort = ""
         wanted_model = None
         loading_models = False
         loading_balance = False
 
         async def load_models(owner: str) -> None:
-            nonlocal catalog_time, loading_models, wanted_model
+            nonlocal catalog_time, loading_models, wanted_model, router_catalog, wanted_effort
             if loading_models or model_select.value != "openrouter":
                 return
             loading_models = True
@@ -605,13 +611,18 @@ def _new_bench_dialog(
             catalog_note.set_text("Загрузка моделей…")
             selected = router_model.value or wanted_model
             try:
-                ids = await ctx.benches.openrouter_models(owner)
+                router_catalog = await ctx.benches.openrouter_catalog(owner)
+                ids = list(router_catalog)
+                saved_effort = wanted_effort or effort.value or ""
+                reset_effort()
                 router_model.set_options(ids, value=selected if selected in ids else None)
+                wanted_effort = saved_effort
                 catalog_note.set_text(("Сохранённая модель недоступна. Выберите другую" if selected and selected not in ids else "")
                                       if ids else "Шлюз вернул пустой каталог")
                 catalog_time = asyncio.get_running_loop().time()
                 wanted_model = None
             except (OSError, ValueError, RuntimeError) as exc:
+                router_catalog = {}
                 router_model.set_options([], value=None)
                 catalog_note.set_text(str(exc))
                 catalog_time = None
@@ -656,6 +667,7 @@ def _new_bench_dialog(
             model_fields.set_visibility(not oracle.value)
             judge.set_visibility(oracle.value)
             agent_select.set_visibility(not oracle.value)
+            effort.set_visibility(not oracle.value)
             router_fields.set_visibility(router and not oracle.value)
             inference.set_visibility(not router and not oracle.value)
             jobs.set_visibility(not router and not oracle.value)
@@ -708,7 +720,7 @@ def _new_bench_dialog(
             return available
 
         def fill_setup(preset: Preset, *, session_id: str | None = None, exact: bool = False) -> None:
-            nonlocal setup, wanted_model
+            nonlocal setup, wanted_model, wanted_effort
             setup = preset
             local_groups = set_file_choices(preset.config_files if admin else {})
             oracle.set_value(preset.agent == "oracle" or preset.inference == "oracle")
@@ -760,6 +772,8 @@ def _new_bench_dialog(
             carry_files.set_visibility(admin and bool(preset.config_files))
             carry_files.set_value(admin and bool(preset.config_files) and not (session_id and model_select.value is None))
             sync_manual_fields()
+            reset_effort()
+            wanted_effort = preset.reasoning_effort
 
         async def apply_preset(name: str | None) -> None:
             nonlocal setup, wanted_model
@@ -918,7 +932,7 @@ def _new_bench_dialog(
 
         async def rebuild() -> None:
             """Черновик: exp.yaml → реестр → --print-config → превью и preflight."""
-            nonlocal model_config_changed
+            nonlocal model_config_changed, wanted_effort
             busy.set_visibility(True)
             preview_button.disable()
             start_button.disable()
@@ -957,6 +971,23 @@ def _new_bench_dialog(
                         spec = draft.spec = limited
                         spec.write()
                         draft.resolved, draft.resolve_error = await ctx.benches.print_config(spec)
+                effort_problem = ""
+                if draft.resolved is not None:
+                    levels, kinds, backend = ctx.benches.reasoning_options(spec, draft.resolved, router_catalog)
+                    requested = wanted_effort or effort.value or ""
+                    selected = requested if requested in levels else ""
+                    effort.set_options({"": "По умолчанию", **{v: v for v in levels}}, value=selected)
+                    effort.set_enabled(bool(levels))
+                    effort.props(remove="hint", add='hint="Уровни недоступны"' if not levels else None)
+                    wanted_effort = ""
+                    if requested and not selected:
+                        effort_problem = f"Уровень {requested!r} недоступен. Выберите значение и обновите превью."
+                    if selected:
+                        spec = draft.spec = replace(spec, reasoning_effort=selected, reasoning_agents=kinds, reasoning_backend=backend)
+                        spec.write()
+                        draft.resolved, draft.resolve_error = await ctx.benches.print_config(spec)
+                        if draft.resolved and not reasoning.applied(selected, kinds, backend, draft.resolved):
+                            effort_problem = "Выбранный reasoning_effort не применился к агентам материализации"
                 session_status = ctx.sessions.get(spec.session.id).status if spec.session else None
                 draft.preview = from_resolved(
                     draft.resolved or {}, revision=_revision_title(revision), context=ctx.kube_status.context or "", run_dir=spec.run_dir,
@@ -973,6 +1004,8 @@ def _new_bench_dialog(
                     foreign_models=foreign, model_name=spec.effective_model or draft.preview.model, agent=spec.agent, recipe=spec.recipe,
                     dataset=spec.dataset_label, issues=load_issues(), session_status=session_status, overlay_drift=[d.summary for d in draft.drift],
                 )
+                if effort_problem:
+                    draft.checks.append(Check("reasoning_effort", "Reasoning effort", "fail", effort_problem))
                 if spec.openrouter and ctx.kube_status.allowed and ctx.kube_status.ready:
                     permissions = await ctx.kube.can_i(openrouter.permissions())
                     missing = [key for key, allowed in permissions.items() if not allowed]
@@ -1111,6 +1144,16 @@ def _new_bench_dialog(
                 shutil.rmtree(ctx.paths.runs / draft.run_id, ignore_errors=True)
                 ctx.store.delete_draft(draft.run_id)
 
+        def reset_effort() -> None:
+            nonlocal wanted_effort
+            wanted_effort = ""
+            effort.set_options({"": "По умолчанию"}, value="")
+            effort.props('hint="Уровни после превью"')
+            effort.disable()
+
+        for element in (oracle, agent_select, model_select, router_model):
+            element.on_value_change(lambda _: reset_effort())
+        effort.on_value_change(lambda _: mark_model_config_changed() if not busy.visible else None)
         preset_select.on_value_change(lambda e: apply_preset(e.value))
         dataset_select.on_value_change(lambda e: fill_from_registry(e.value))
         for element in (oracle, model_select, dataset_select, jobs, gpu_type, apr):

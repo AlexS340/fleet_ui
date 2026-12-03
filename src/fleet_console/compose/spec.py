@@ -22,6 +22,7 @@ from fleet_console.fleetref.profile import CONFIGS_REL
 from fleet_console.fleetref.sync import fleet_argv
 from fleet_console.presets import DatasetRef
 from fleet_console.compose.preview import gpu_in
+from fleet_console.compose import reasoning
 
 SLUG_RE = re.compile(r"[^a-z0-9]+")
 LABEL_MAX = 63  # run_id — значение лейбла fleet/run-name
@@ -114,6 +115,9 @@ class BenchSpec:
 
     upstream: str = ""
     instance_type: str = ""
+    reasoning_effort: str = ""
+    reasoning_backend: str = ""
+    reasoning_agents: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.oracle:
@@ -326,6 +330,7 @@ class BenchSpec:
         if isinstance(data["dataset"], dict):
             data["dataset"] = DatasetRef.model_validate(data["dataset"])
         data["extra"] = tuple(data.get("extra") or ())
+        data["reasoning_agents"] = tuple(data.get("reasoning_agents") or ())
         data.setdefault("isolate_model", False)  # прежним прогонам нельзя менять маршрут
         data.setdefault("read_only_measure", False)
         data["pod"] = pod or data.get("pod", "")
@@ -335,7 +340,7 @@ class BenchSpec:
 
     # --- команды ------------------------------------------------------------
     def service_overrides(self) -> list[str]:
-        values = [*self.extra,
+        values = [*self.extra, *reasoning.overrides(self.reasoning_effort, self.reasoning_agents, self.reasoning_backend),
             f"hydra.searchpath=[file://{self.worktree / CONFIGS_REL},file://{self.overlay}]",
             f"experiment.run_id={self.run_id}",
             f"output_dir={self.out_dir}",

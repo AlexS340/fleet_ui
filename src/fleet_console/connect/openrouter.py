@@ -6,6 +6,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
+from fleet_console.compose.reasoning import router_efforts
 from fleet_console.runner import Runner
 
 DEFAULT_ORIGIN = "https://openrouter-proxy.sberai-rnd.ru"
@@ -48,16 +49,21 @@ async def _get(runner: Runner, upstream: str, token: str, proxy: str, path: str)
     return payload
 
 
-async def models(runner: Runner, upstream: str, token: str, proxy: str) -> list[str]:
+async def catalog(runner: Runner, upstream: str, token: str, proxy: str) -> dict[str, tuple[str, ...]]:
     payload = await _get(runner, upstream, token, proxy, "/v1/models")
-    try:
-        data = payload["data"]
-        if not isinstance(data, list):
-            raise TypeError
-        ids = (item.get("id") if isinstance(item, dict) else item for item in data)
-        return sorted({model for model in ids if isinstance(model, str) and model and model.isprintable() and "${" not in model})
-    except (ValueError, KeyError, TypeError) as exc:
-        raise ValueError("Некорректный ответ каталога OpenRouter") from exc
+    if not isinstance(payload.get("data"), list):
+        raise ValueError("Некорректный ответ каталога OpenRouter")
+    result = {}
+    for item in payload["data"]:
+        model = item.get("id") if isinstance(item, dict) else item
+        if isinstance(model, str) and model and model.isprintable() and "${" not in model:
+            if model not in result or isinstance(item, dict):
+                result[model] = router_efforts(item) if isinstance(item, dict) else ()
+    return dict(sorted(result.items()))
+
+
+async def models(runner: Runner, upstream: str, token: str, proxy: str) -> list[str]:
+    return list(await catalog(runner, upstream, token, proxy))
 
 
 def _amount(value: object) -> float:

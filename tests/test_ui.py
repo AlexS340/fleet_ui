@@ -1006,8 +1006,8 @@ async def test_select_openrouter_model_and_refresh_catalog(user: User, monkeypat
     monkeypatch.setitem(fakes.GROUPS, "openrouter", ["common"])
     monkeypatch.setitem(fakes.GROUPS, "mode", ["openrouter"])
     await ctx.manager.prepare("master")
-    catalog = AsyncMock(side_effect=[["provider/model"], []])
-    monkeypatch.setattr(ctx.benches, "openrouter_models", catalog)
+    catalog = AsyncMock(side_effect=[{"provider/model": ()}, {}])
+    monkeypatch.setattr(ctx.benches, "openrouter_catalog", catalog)
     balance = AsyncMock(side_effect=["Остаток по ключу: 3,75 USD", ValueError()])
     monkeypatch.setattr(ctx.benches, "openrouter_balance", balance)
     await user.open("/runs")
@@ -1023,3 +1023,61 @@ async def test_select_openrouter_model_and_refresh_catalog(user: User, monkeypat
     await user.should_see("Шлюз вернул пустой каталог")
     await user.should_see("Остаток по ключу недоступен")
     assert model.value is None
+
+
+async def test_reasoning_from_preview_to_run_spec(user: User, monkeypatch):
+    from fleet_console.compose.reuse import preset_from_run
+    from fleet_console.connect.kube import KubeStatus
+
+    ctx = fakes.CTX
+    ctx.kube_status = KubeStatus(context="internal", allowed=True, ready=True, permissions={"get nodes": True})
+    await ctx.manager.prepare("master")
+    print_config = ctx.benches.print_config
+
+    async def glm_preview(spec, *args):
+        data, error = await print_config(spec, *args)
+        data["mlsc"]["create_job"]["job"].update(image="fleet-glm-5.3-flash:vllm-0.32.0", cmd="serve -- model_serve")
+        if spec.reasoning_effort:
+            assert f"++harbor_job.agents.0.kwargs.llm_call_kwargs.extra_body.chat_template_kwargs.reasoning_effort={spec.reasoning_effort}" in spec.service_overrides()
+            data["harbor_job"]["agents"][0]["kwargs"] = {"llm_call_kwargs": {"extra_body": {
+                "chat_template_kwargs": {"reasoning_effort": spec.reasoning_effort}}}}
+        return data, error
+
+    monkeypatch.setattr(ctx.benches, "print_config", glm_preview)
+    await user.open("/runs")
+    user.find("Запустить бенч").click()
+    effort = _select(user, "Reasoning effort")
+    assert not effort.enabled
+    user.find("Превью и preflight").click()
+    await user.should_see("Что и где будет запущено")
+    assert list(effort.options) == ["", "low", "high", "max"]
+    effort.set_value("max")
+    user.find("Превью и preflight").click()
+    await user.should_not_see("Обновите превью и preflight")
+    directory, = ctx.paths.runs.iterdir()
+    spec = BenchSpec.from_json((directory / "spec.json").read_text())
+    assert spec.reasoning_effort == "max" and preset_from_run(spec, directory, name="again", sha=spec.sha).reasoning_effort == "max"
+    effort.set_value("")
+    user.find("Превью и preflight").click()
+    await user.should_not_see("Обновите превью и preflight")
+    assert "reasoning_effort" not in (directory / "overrides.txt").read_text()
+    effort.set_value("high")
+    user.find("Превью и preflight").click()
+    await user.should_not_see("Обновите превью и preflight")
+    await user.should_see("Preflight: ✗ 0")
+    user.find(marker="accept-warnings").elements.pop().set_value(True)
+    user.find(marker="start-bench").click()
+    await user.should_see("Запустить прогон?")
+    user.find("Да, запустить").click()
+    await user.should_see("Заявка принята")
+    await asyncio.gather(*ctx.benches.tasks.values())
+    run, = ctx.benches.runs()
+    assert run.status == "done"
+    materialize = next(s for s in ctx.benches.stages(run.id) if s.stage == "materialize")
+    assert "chat_template_kwargs.reasoning_effort=high" in materialize.command
+    await user.open(f"/runs/{run.id}")
+    user.find("Запустить с теми же параметрами").click()
+    await user.should_see("Новый прогон из истории")
+    await user.should_see("Что и где будет запущено")
+    assert _select(user, "Reasoning effort").value == "high"
+    await user.should_not_see("Обновите превью и preflight")

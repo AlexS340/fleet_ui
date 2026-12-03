@@ -26,6 +26,7 @@ import yaml
 from fleet_console.auth import Access, AccessDenied
 from fleet_console.compose import BenchSpec, Check, Preview, SessionLink, from_resolved
 from fleet_console.compose.local_datasets import LocalDataset
+from fleet_console.compose import reasoning
 from fleet_console.compose.model_route import judge_availability, model_route_problem
 from fleet_console.compose.policy import check_gpu, private_root, supports_private_measure
 from fleet_console.compose.task_issues import task_issue_checks
@@ -326,6 +327,24 @@ class BenchManager:
     async def openrouter_models(self, owner: str) -> list[str]:
         return await openrouter.models(self.runner, *self._openrouter_connection(owner))
 
+    async def openrouter_catalog(self, owner: str) -> dict[str, tuple[str, ...]]:
+        return await openrouter.catalog(self.runner, *self._openrouter_connection(owner))
+
+    def reasoning_options(self, spec: BenchSpec, resolved: dict, catalog: dict[str, tuple[str, ...]]):
+        if spec.openrouter:
+            backend, levels = "openrouter", catalog.get(spec.model_name, ())
+        else:
+            model = resolved
+            if spec.session:
+                try:
+                    model = yaml.safe_load((Path(self.sessions.get(spec.session.id).dir) / "resolved.yaml").read_text()) or {}
+                except (OSError, yaml.YAMLError):
+                    model = {}
+            job = (model.get("mlsc") or {}).get("create_job", {}).get("job", {})
+            backend, levels = reasoning.cluster_model(job) if not spec.oracle else ("", ())
+        allowed, kinds = reasoning.options(resolved, levels, backend)
+        return allowed, kinds, backend
+
     async def openrouter_balance(self, owner: str) -> str:
         return await openrouter.balance(self.runner, *self._openrouter_connection(owner))
 
@@ -480,6 +499,12 @@ class BenchManager:
             raise BenchError("Проверьте шлюз и личный ключ OpenRouter в настройках")
         if preview.run_id != spec.run_id:
             raise BenchError("Итоговый конфиг меняет ID прогона")
+        if spec.reasoning_effort:
+            catalog = await self.openrouter_catalog(owner) if spec.openrouter else {}
+            levels, kinds, backend = self.reasoning_options(spec, resolved, catalog)
+            if (spec.reasoning_effort not in levels or kinds != spec.reasoning_agents or backend != spec.reasoning_backend
+                    or not reasoning.applied(spec.reasoning_effort, kinds, backend, resolved)):
+                raise BenchError("Итоговый конфиг не подтверждает reasoning_effort для модели и агентов")
         if problem := spec.gpu_problem(resolved):
             raise BenchError(problem)
         if problem := await model_route_problem(spec, resolved, preview, self.runner, self.settings, session_ready=True):
