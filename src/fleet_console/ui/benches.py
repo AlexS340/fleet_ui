@@ -80,6 +80,8 @@ COLUMNS = [
     {"name": "id", "label": "Прогон", "field": "id", "align": "left", "sortable": True,
      "style": "white-space: normal; overflow-wrap: anywhere; min-width: 8rem; max-width: 19rem"},
     {"name": "status", "label": "Статус", "field": "status", "align": "left"},
+    {"name": "author", "label": "Автор", "field": "author", "align": "left",
+     "style": "white-space: normal; overflow-wrap: anywhere; max-width: 10rem"},
     {"name": "model", "label": "Модель", "field": "model", "align": "left"},
     {"name": "dataset", "label": "Датасет", "field": "dataset", "align": "left"},
     {"name": "tasks", "label": "Задачи: идут / очередь / готово", "field": "tasks", "align": "left"},
@@ -265,6 +267,11 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
                 until = ui.input("Начат по").props("type=datetime-local stack-label").classes("w-full sm:w-52")
                 reset = ui.button("Сбросить", on_click=lambda: reset_filters()).props("flat no-caps")
         table = ui.table(columns=COLUMNS, rows=[], row_key="id", pagination=10).classes("w-full bench-runs").props("dense flat").mark("bench-runs")
+        table.add_slot("body-cell-id", """
+            <q-td :props="props">{{ props.value }}
+              <div v-if="props.row.author !== '—'" class="lt-sm text-xs">Автор: {{ props.row.author }}</div>
+            </q-td>
+        """)
         table.add_slot("body-cell-status", RUN_STATUS_SLOT)
         table.on("rowClick", lambda e: _run_dialog(ctx, e.args[1]["id"], render))
         empty = ui.label("Прогонов ещё нет. «Запустить бенч» собирает exp.yaml из пресета, показывает превью и preflight, затем ведёт стадии fleet.").classes(
@@ -292,13 +299,16 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
         secrets = list(ctx.benches.secrets().values())
         summaries = {r.id: _error_summary(_error_text(r.error, secrets)) for r in runs}
         rows = []
-        for r in runs[:50]:
+        visible = runs[:50]
+        authors = ctx.store.bench_authors([r.id for r in visible])
+        for r in visible:
             c = r.counters
             tasks = f"{c.get('running', 0)} / {c.get('queue') if c.get('queue') is not None else '—'} / {c.get('completed') if c.get('completed') is not None else '—'}"
             replicas, mlsc_error = _run_mlsc(ctx, r, secrets)
             rows.append(
                 {
                     "id": r.id,
+                    "author": "Локальный пользователь" if authors.get(r.id) == LOCAL_OWNER else authors.get(r.id, "—"),
                     "model": r.model or r.recipe,
                     "dataset": dataset_of(r) if isinstance(dataset_of(r), str) else dataset_of(r).label,
                     "status": _status_text(r) + (" · активны ресурсы" if remaining[r.id] else ""),

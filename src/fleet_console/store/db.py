@@ -466,6 +466,16 @@ class Store:
     def request(self, request_id: str):
         return self.conn.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
 
+    def bench_authors(self, run_ids: list[str]) -> dict[str, str]:
+        if not run_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in run_ids)
+        return dict(self.conn.execute(
+            "SELECT r.id, COALESCE(NULLIF(u.display_name, ''), r.owner_id) "
+            "FROM requests r LEFT JOIN users u ON u.id = r.owner_id "
+            f"WHERE r.kind = 'bench' AND r.id IN ({placeholders})", run_ids,
+        ))
+
     def request_by_key(self, owner_id: str, kind: str, key: str):
         return self.conn.execute("SELECT * FROM requests WHERE owner_id=? AND kind=? AND request_key=?", (owner_id, kind, key)).fetchone()
 

@@ -22,6 +22,21 @@ def test_hidden_status_combinations() -> None:
 
 
 @pytest.mark.nicegui_main_file("tests/auth_ui_main.py")
+async def test_run_author_survives_transfer_and_legacy_author_is_unknown(user: User) -> None:
+    store = fakes.CTX.store
+    await user.http_client.post("/test-login", data={"user": "bob", "password": "bob-test"})
+    store.update_user("operator", "alice", role="user", enabled=True, display_name="Алиса",
+                      run_limit=None, gpu_limit=None)
+    store.enqueue(BenchRun("transferred", "done", fakes.NOW.isoformat(), owner_id="alice"), 0, "test")
+    store.set_run_ownership("operator", "transferred", "bob", [])
+
+    await user.open("/runs")
+    table = user.find(marker="bench-runs").elements.pop()
+    assert any(col["label"] == "Автор" and col["field"] == "author" for col in table.columns)
+    assert {row["id"]: row["author"] for row in table.rows} == {"transferred": "Алиса", "bob-cowork": "—"}
+
+
+@pytest.mark.nicegui_main_file("tests/auth_ui_main.py")
 async def test_filters_use_visible_history_before_row_limit(user: User) -> None:
     store = fakes.CTX.store
     await user.http_client.post("/test-login", data={"user": "alice", "password": "alice-test"})
