@@ -52,13 +52,16 @@ async def _get(runner: Runner, upstream: str, token: str, proxy: str, path: str)
 async def catalog(runner: Runner, upstream: str, token: str, proxy: str) -> dict[str, tuple[str, ...]]:
     payload = await _get(runner, upstream, token, proxy, "/v1/models")
     if not isinstance(payload.get("data"), list):
-        raise ValueError("Некорректный ответ каталога OpenRouter")
+        raise ValueError("Некорректный ответ каталога OpenRouter")  # noqa: TRY004 — ошибка данных шлюза
     result = {}
     for item in payload["data"]:
         model = item.get("id") if isinstance(item, dict) else item
-        if isinstance(model, str) and model and model.isprintable() and "${" not in model:
-            if model not in result or isinstance(item, dict):
-                result[model] = router_efforts(item) if isinstance(item, dict) else ()
+        if not isinstance(model, str) or not model or not model.isprintable() or "${" in model:
+            continue
+        if isinstance(item, dict):
+            result[model] = router_efforts(item)
+        else:
+            result.setdefault(model, ())
     return dict(sorted(result.items()))
 
 

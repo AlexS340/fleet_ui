@@ -393,8 +393,8 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
         since.set_value("")
         until.set_value("")
 
-    for field in (statuses, owner, since, until):
-        field.on_value_change(render)
+    for control in (statuses, owner, since, until):
+        control.on_value_change(render)
     render()
     ui.timer(3.0, render)
     if run_id:
