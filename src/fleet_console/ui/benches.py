@@ -71,7 +71,7 @@ from fleet_console.ui.header import build_header
 from fleet_console.ui.local_datasets import local_panel
 
 STATUS_TEXT = {"queued": "в очереди", "running": "идёт", "attention": "требует внимания", "stopping": "останавливается", "stopped": "остановлен", "failed": "не удался", "done": "готов"}
-HIDDEN_STATUS_OPTIONS = {
+STATUS_OPTIONS = {
     "failed": "Неудачные и с ошибками", "stopped": "Остановленные", "running": "Выполняющиеся",
     "queued": "В очереди", "attention": "Требуют внимания", "stopping": "Останавливаются", "done": "Успешные",
 }
@@ -116,9 +116,9 @@ def _when(text: str | None) -> str:
     return datetime.fromisoformat(text).astimezone().strftime("%d.%m %H:%M") if text else "—"
 
 
-def _matches_run_filters(run: BenchRun, hidden: list[str], owner: str | None, since: str, until: str) -> bool:
+def _matches_run_filters(run: BenchRun, statuses: list[str], owner: str | None, since: str, until: str) -> bool:
     status = "failed" if run.status == "done" and run.failed_attempts else run.status
-    if status in hidden or (owner and run.owner_id != owner):
+    if (statuses and status not in statuses) or (owner and run.owner_id != owner):
         return False
     if not (since or until):
         return True
@@ -259,8 +259,8 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
         banner = ui.label().classes("w-full text-negative text-sm whitespace-pre-wrap break-words bench-run-banner")
         with ui.expansion("Фильтры", icon="filter_list").classes("w-full").props("dense") as filters:
             with ui.row().classes("w-full items-end gap-3"):
-                hidden = ui.select(
-                    HIDDEN_STATUS_OPTIONS, multiple=True, clearable=True, label="Скрыть статусы",
+                statuses = ui.select(
+                    STATUS_OPTIONS, multiple=True, clearable=True, label="Оставить",
                 ).props("use-chips").classes("w-full sm:w-64")
                 owner = ui.select({}, label="Владелец", clearable=True).classes("w-full sm:w-44")
                 since = ui.input("Начат с").props("type=datetime-local stack-label").classes("w-full sm:w-52")
@@ -289,8 +289,8 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
         }
         if owner.options != owners:
             owner.set_options(owners, value=owner.value if owner.value in owners else None)
-        runs = [r for r in accessible if _matches_run_filters(r, hidden.value or [], owner.value, since.value, until.value)]
-        filtering = bool(hidden.value or owner.value or since.value or until.value)
+        runs = [r for r in accessible if _matches_run_filters(r, statuses.value or [], owner.value, since.value, until.value)]
+        filtering = bool(statuses.value or owner.value or since.value or until.value)
         filters.set_text(f"Фильтры · найдено {len(runs)}" if filtering else "Фильтры")
         filters.set_visibility(bool(accessible))
         reset.set_visibility(filtering)
@@ -339,12 +339,12 @@ async def benches_page(ctx: AppContext, run_id: str | None = None) -> None:
         banner.set_visibility(bool(lines))
 
     def reset_filters() -> None:
-        hidden.set_value([])
+        statuses.set_value([])
         owner.set_value(None)
         since.set_value("")
         until.set_value("")
 
-    for field in (hidden, owner, since, until):
+    for field in (statuses, owner, since, until):
         field.on_value_change(render)
     render()
     ui.timer(3.0, render)

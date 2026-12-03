@@ -10,15 +10,15 @@ from fleet_console.store import BenchRun
 from fleet_console.ui.benches import _matches_run_filters
 
 
-def test_hidden_status_combinations() -> None:
-    statuses = ("failed", "stopped", "running")
-    for size in range(4):
-        for hidden in combinations(statuses, size):
-            for status in (*statuses, "done", "attention", "queued", "stopping"):
+def test_selected_status_combinations() -> None:
+    statuses = ("failed", "stopped", "running", "done")
+    for size in range(len(statuses) + 1):
+        for selected in combinations(statuses, size):
+            for status in (*statuses, "attention", "queued", "stopping"):
                 run = BenchRun("id", status, "2026-01-01")
-                assert _matches_run_filters(run, list(hidden), None, "", "") == (status not in hidden)
+                assert _matches_run_filters(run, list(selected), None, "", "") == (not selected or status in selected)
             run = BenchRun("id", "done", "2026-01-01", failed_attempts=2)
-            assert _matches_run_filters(run, list(hidden), None, "", "") == ("failed" not in hidden)
+            assert _matches_run_filters(run, list(selected), None, "", "") == (not selected or "failed" in selected)
 
 
 @pytest.mark.nicegui_main_file("tests/auth_ui_main.py")
@@ -64,7 +64,7 @@ async def test_filters_use_visible_history_before_row_limit(user: User) -> None:
     user.find("Закрыть", kind=ui.button).click()
     user.find("Фильтры").click()
     selects = {s.props["label"]: s for s in user.find(kind=ui.select).elements}
-    owner, hidden = selects["Владелец"], selects["Скрыть статусы"]
+    owner, statuses = selects["Владелец"], selects["Оставить"]
     dates = {i.props["label"]: i for i in user.find(kind=ui.input).elements}
     assert set(owner.options) == {"alice", "bob"}
 
@@ -77,15 +77,17 @@ async def test_filters_use_visible_history_before_row_limit(user: User) -> None:
     owner.set_value("alice")
     await user.should_see("По этим фильтрам прогонов нет")
     owner.set_value("bob")
-    hidden.set_value(["failed", "running", "stopped"])
+    statuses.set_value(["failed", "running"])
+    await user.should_see("По этим фильтрам прогонов нет")
+    statuses.set_value(["done", "running"])
     assert [r["id"] for r in table.rows] == ["shared"]
 
     dates["Начат с"].set_value("2027-01-01T00:00")
     await user.should_see("Дата «Начат с» позже «Начат по»")
     user.find("Сбросить").click()
-    assert len(table.rows) == 50 and not any((hidden.value, owner.value, dates["Начат с"].value, dates["Начат по"].value))
+    assert len(table.rows) == 50 and not any((statuses.value, owner.value, dates["Начат с"].value, dates["Начат по"].value))
     owner.set_value("bob")
-    hidden.set_value(["queued"])
+    statuses.set_value(["done", "failed"])
     store.set_run_ownership("operator", "shared", "bob", [])
     await user.should_see("Фильтры · найдено 2", retries=45)
     assert set(owner.options) == {"alice"}
