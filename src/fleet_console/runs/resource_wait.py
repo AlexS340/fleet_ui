@@ -85,6 +85,7 @@ async def scored_results(manager: BenchManager, run_id: str, expected: set[str],
     base = manager.s3_base(run_id).rstrip("/") + "/"
     scored = set()
     reports = []
+    verifier_rewards = []
     uncertain = set()
     for obj in await manager.s3_objects(run_id):
         parts = obj.key.split("/")
@@ -99,6 +100,9 @@ async def scored_results(manager: BenchManager, run_id: str, expected: set[str],
             scored.add(uri)
         elif parts[5:] == ["pipeline_report.json"]:
             reports.append((uri, base + obj.key))
+        elif (len(parts) == 10 and parts[5:7] == ["harbor", "job"] and parts[8] == "verifier"
+              and parts[9] in {"reward.txt", "reward.json"}):
+            verifier_rewards.append((uri, base + obj.key))
         elif parts[-1] in {"reward.txt", "reward.json", "result.json", "results.json"} and "task" not in parts[5:]:
             uncertain.add((uri, parts[4]))
     for uri, report_uri in reports:
@@ -112,6 +116,15 @@ async def scored_results(manager: BenchManager, run_id: str, expected: set[str],
         elif report["reward"] is not None:
             raise ValueError("Не удалось прочитать оценку в pipeline_report.json")
         uncertain.discard((uri, report_uri.split("/")[-2]))
+    for uri, reward_uri in verifier_rewards:
+        if uri in scored:
+            continue
+        raw = await manager.s3_text(reward_uri)
+        reward = float(raw) if reward_uri.endswith(".txt") else json.loads(raw)
+        values = list(reward.values()) if isinstance(reward, dict) else [reward]
+        if not values or any(type(value) not in {float, int} for value in values):
+            raise ValueError("Не удалось прочитать оценку verifier. Проверьте результат перед повтором")
+        scored.add(uri)
     if disputed and any(uri in disputed and uri not in scored for uri, _ in uncertain):
         raise Wait("В S3 есть результат спорной отправки без подтверждённой оценки")
     if any(uri not in scored for uri, _ in uncertain):

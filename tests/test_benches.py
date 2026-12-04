@@ -666,6 +666,106 @@ async def test_failed_attempt_recovery_reserves_quota_and_uses_existing_version(
     assert json.loads(cmd["stdin"])["failed"] == [run.preview["s3"] + "/" + rel]
 
 
+async def test_finish_unscored_in_original_run(h: Harness, monkeypatch, tmp_path):
+    from fleet_console.observe.s3 import S3Object
+    from fleet_console.runs.retry_manifests import recover
+
+    h.submitter = "done"
+    run = await h.start()
+    spec = h.spec()
+    base = run.preview["s3"]
+    root = tmp_path / "submitter" / run.id
+    objects, records, missing = [], [], []
+    for i in range(200):
+        rel = f"bench/agent/results/task-{i}"
+        uri = f"{base}/{rel}"
+        records.append({"result_s3_prefix": uri})
+        folder = "completed" if i < 143 else "submitted" if i == 143 else "submit_errors"
+        manifest = json.dumps({"metadata": {"labels": {"fleet/run-name": run.id}, "annotations": {"fleet/results-s3": uri}}})
+        for path in (root / folder / f"{i}.yaml", spec.out_dir / rel / "manifest.yaml"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(manifest)
+        if i == 142:
+            objects.append(S3Object(rel + "/try1/harbor/job/trial/verifier/reward.json", 12, ""))
+        elif i < 143:
+            objects.append(S3Object(rel + "/try1/COMPLETED", 0, ""))
+        elif i == 143:
+            objects.append(S3Object(rel + "/try1/pipeline_report.json", 15, ""))
+        else:
+            missing.append(uri)
+    (spec.out_dir / ".fleet/tasks.json").write_text(json.dumps(records))
+    (root / "agents_limit").write_text("8")
+
+    async def artifacts(_):
+        return objects
+
+    async def report(_):
+        return '{"reward":0}'
+
+    monkeypatch.setattr(h.mgr, "s3_objects", artifacts)
+    monkeypatch.setattr(h.mgr, "s3_text", report)
+    selected, scored = await h.mgr.unscored_tasks(run.id)
+    assert selected == set(missing) and len(scored) == 144
+    h.runner.on("kubectl", "get", "pods", "-n", NS)
+    h.settings.quotas.total_gpus = 0
+    with pytest.raises(BenchError, match="изменился"):
+        await h.mgr.retry_failed(run.id, sorted(missing[:-1]))
+    await h.mgr.retry_failed(run.id, sorted(missing))
+    assert json.loads(h.mgr.get(run.id).retry_selection) == sorted(missing)
+    assert h.mgr.get(run.id).status == "queued"
+
+    async def limit(_, value):
+        (root / "agents_limit").write_text(str(value))
+
+    original = h.runner.run
+
+    async def command(argv, **kwargs):
+        if argv[-1] == "unscored":
+            payload = json.loads(kwargs["stdin"])
+            recover(root, set(payload["expected"]), set(payload["scored"]), set(), manual_retry=True)
+            return Result(argv, 0)
+        return await original(argv, **kwargs)
+
+    monkeypatch.setattr(h.mgr, "agent_limit", limit)
+    monkeypatch.setattr(h.runner, "run", command)
+    queued = h.mgr.get(run.id)
+    late = S3Object("bench/agent/results/task-199/try1/COMPLETED", 0, "")
+    objects.append(late)
+    with pytest.raises(BenchError, match="изменился"):
+        await h.mgr._prepare_retry(queued)
+    assert (root / "agents_limit").read_text() == "8"
+    objects.remove(late)
+    await h.mgr._prepare_retry(queued)
+    await h.mgr._prepare_retry(queued)  # resume after the manifests were moved
+    assert {p.stem for p in (root / "pending").glob("*.yaml")} == {str(i) for i in range(144, 200)}
+    assert len(list((root / "completed").glob("*.yaml"))) == 144
+    assert not list((root / "submit_errors").glob("*.yaml"))
+    stage = h.mgr._stage
+
+    async def execute(rid, saved_spec, name):
+        if name == "start_llm":
+            h.configuration["application_version_states"][str(run.version_id)] = {"planned": 1, "current": 1}
+        if name == "launch":
+            for path in (root / "pending").glob("*.yaml"):
+                objects.append(S3Object(f"bench/agent/results/task-{path.stem}/try1/COMPLETED", 0, ""))
+                path.rename(root / "completed" / path.name)
+        if name == "measure":
+            left, finished = await h.mgr.unscored_tasks(rid)
+            assert not left and len(finished) == len(records)
+        return await stage(rid, saved_spec, name)
+
+    monkeypatch.setattr(h.mgr, "_stage", execute)
+    h.runner.on("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "curl",
+                stdout=json.dumps({"data": [{"id": run.model}]}))
+    h.stages.clear()
+    h.settings.quotas.total_gpus = 160
+    await h.mgr.dispatch()
+    await h.mgr.tasks[run.id]
+    assert h.mgr.get(run.id).status == "done", h.mgr.get(run.id).error
+    assert h.stages == ["start_llm", "check", "launch", "stop_llm", "measure"]
+    assert h.store.measurement(run.id) and h.store.request(run.id)["state"] == "released"
+
+
 def test_retry_manifest_selection_is_exact_and_resumable(tmp_path):
     from fleet_console.runs.retry_manifests import prepare
 

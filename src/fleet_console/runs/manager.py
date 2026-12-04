@@ -562,7 +562,14 @@ class BenchManager:
             return None  # карточка повторит чтение при открытии
         return len(s3.failed_selection(results))
 
-    async def retry_failed(self, run_id: str, selection: dict[str, int], *, access: Access | None = None) -> None:
+    async def unscored_tasks(self, run_id: str, *, access: Access | None = None) -> tuple[set[str], set[str]]:
+        run = access.run(run_id) if access else self.get(run_id)
+        spec = await self.spec_of(run)
+        expected = await asyncio.to_thread(resource_wait.expected_results, spec, self.s3_base(run_id))
+        scored = await resource_wait.scored_results(self, run_id, expected)
+        return expected - scored, scored
+
+    async def retry_failed(self, run_id: str, selection: dict[str, int] | list[str], *, access: Access | None = None) -> None:
         async with self._actions.setdefault(run_id, asyncio.Lock()):
             run = access.run(run_id) if access else self.get(run_id)
             if run.active or not selection or (run.version_id is None and run.inference not in {"openrouter", "oracle"}):
@@ -576,7 +583,7 @@ class BenchManager:
             self.store.event("bench_retry_failed", run_id, "ok", f"Попыток: {len(selection)}")
             await self.dispatch()
 
-    async def _retry_sources(self, run: BenchRun, selection: dict[str, int]) -> dict[str, s3.TaskResult]:
+    async def _retry_sources(self, run: BenchRun, selection: dict[str, int] | list[str]) -> dict[str, list[str]]:
         sub = await self._read_submitter(run.id)
         if sub is None or sub.alive or await active_workflows(self.runner, self.settings.namespace, run.id):
             raise BenchError("Нужен остановленный сабмиттер без активных workflows и сохранённые манифесты")
@@ -592,10 +599,24 @@ class BenchManager:
         elif spec.uses_mlsc and (not spec.session or spec.session.version_id != run.version_id
               or not mlsc.replica_counts(configuration, run.version_id)[1]):
             raise BenchError("Исходная сессия модели недоступна")
+        if isinstance(selection, list):
+            missing, scored = await self.unscored_tasks(run.id)
+            if sorted(missing) != selection:
+                raise BenchError("Список задач без оценки изменился. Обновите карточку")
+            # A closed run can outlive Argo history. For an explicit retry check
+            # for surviving worker pods as well as the submitter and workflows.
+            pods = await self.runner.run(["kubectl", "get", "pods", "-n", self.settings.namespace,
+                                          "-l", f"fleet/run-name={run.id}", "--field-selector",
+                                          "status.phase!=Succeeded,status.phase!=Failed", "-o", "name"], timeout=60)
+            if not pods.ok or pods.stdout.strip():
+                raise BenchError("Не подтверждено завершение рабочих подов прогона")
+            return {"expected": sorted(missing | scored), "scored": sorted(scored)}
         results = s3.scan_results(await self.s3_objects(run.id))
         if s3.failed_selection(results) != selection:
             raise BenchError("Последние попытки в S3 изменились. Обновите список задач")
-        return results
+        base = self.s3_base(run.id).rstrip("/") + "/"
+        return {"failed": [base + rel for rel in selection],
+                "completed": [base + rel for rel, task in results.items() if task.status == "completed"]}
 
     async def _restore_retry_limit(self, run: BenchRun, spec: BenchSpec) -> None:
         if spec.oracle and (problem := await judge_availability(spec, self.runner, self.settings)):
@@ -621,13 +642,12 @@ class BenchManager:
 
     async def _prepare_retry(self, run: BenchRun) -> None:
         selection = json.loads(run.retry_selection)
-        results = await self._retry_sources(run, selection)
-        base = self.s3_base(run.id).rstrip("/") + "/"
-        payload = {"failed": [base + rel for rel in selection],
-                   "completed": [base + rel for rel, task in results.items() if task.status == "completed"]}
-        script = Path(__file__).with_name("retry_manifests.py").read_text()
+        payload = await self._retry_sources(run, selection)
         cmd = ["kubectl", "exec", "-i", "-n", self.settings.namespace, self.settings.cluster.submitter_pod,
-               "--", "python3", "-c", script, f"{submitter.ROOT}/{run.id}"]
+               "--", "python3", "-c", resource_wait.MANIFEST_SCRIPT, f"{submitter.ROOT}/{run.id}"]
+        if isinstance(selection, list):
+            await self.agent_limit(run.id, 0)
+            cmd.append("unscored")
         result = await self.runner.run(cmd, stdin=json.dumps(payload), timeout=120)
         if not result.ok:
             raise BenchError("Не удалось подготовить манифесты: " + result.stderr.strip()[-500:])

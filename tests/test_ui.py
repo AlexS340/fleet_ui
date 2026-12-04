@@ -1039,6 +1039,39 @@ async def test_closed_run_opens_failed_retry_confirmation(user: User):
     assert ctx.store.request(run.id)["state"] == "released"
 
 
+async def test_closed_run_offers_unscored_tasks_without_failed_flag(user: User, monkeypatch):
+    from fleet_console.observe.s3 import S3Object
+
+    ctx = fakes.CTX
+    directory = ctx.paths.runs / "missing-demo"
+    index = directory / "out/.fleet/tasks.json"
+    index.parent.mkdir(parents=True)
+    index.write_text("[{},{}]")
+    run = BenchRun(directory.name, "queued", fakes.NOW.isoformat(), version_id=2122, dir=str(directory),
+                   preview_json=json.dumps({"s3": "s3://b/missing-demo"}))
+    ctx.store.enqueue(run, 1, run.id)
+    ctx.store.update_bench(run.id, status="done")
+    ctx.store.release(run.id)
+
+    async def artifacts(_, **kwargs):
+        return [S3Object("b/a/results/t1/try1/COMPLETED", 0, "")]
+
+    async def unscored(_, *, access):
+        assert access.run(run.id).id == run.id
+        return {"s3://b/missing-demo/b/a/results/t2"}, {"s3://b/missing-demo/b/a/results/t1"}
+
+    monkeypatch.setattr(ctx.benches, "s3_objects", artifacts)
+    monkeypatch.setattr(ctx.benches, "unscored_tasks", unscored)
+    await user.open("/runs/missing-demo")
+    await user.should_see("Досчитать задачи без оценки")
+    user.find("Досчитать задачи без оценки", kind=ui.button).click()
+    await user.should_see("Досчитать задачи без оценки?")
+    await user.should_see("Без оценки: 1. С готовым результатом: 1.")
+    await user.should_see("резерв 1 GPU")
+    user.find("Отмена").click()
+    assert ctx.store.request(run.id)["state"] == "released"
+
+
 async def test_admin_argo_history_finds_deleted_workflow(user: User) -> None:
     ctx = fakes.CTX
     ctx.argo_history.save(ctx.history_scope, [cluster_samples.completed_workflow("deleted-from-argo", age=4000)], "20")

@@ -1869,18 +1869,40 @@ def _tasks_section(ctx: AppContext, run: BenchRun, s3_base: str) -> Callable[[],
         retry = ui.button("Повторить неудачные попытки", on_click=lambda: confirm_retry()).props("unelevated no-caps")
         retry.set_visibility(False)
 
-    def confirm_retry() -> None:
-        selected = failed_selection(state["results"])
+    async def confirm_retry() -> None:
+        selected: dict[str, int] | list[str] = failed_selection(state["results"])
         current = ctx.access.run(run.id)
-        if current.active or not selected:
+        if current.active:
             return
         request = ctx.store.request(run.id)
-        confirm_dialog("Повторить неудачные попытки?", [
-            f"Прогон {run.id} · последних попыток с FAILED: {len(selected)}.",
+        if not request:
+            return
+        action = "Повторить"
+        title = "Повторить неудачные попытки?"
+        count = f"последних попыток с FAILED: {len(selected)}."
+        if state.get("materialized"):
+            retry.disable()
+            note.set_text("Сверяю исходные задачи и оценки в S3…")
+            try:
+                missing, scored = await ctx.benches.unscored_tasks(run.id, access=ctx.access)
+            except Exception as exc:
+                note.set_text(f"Не удалось подготовить досчёт: {exc}")
+                return
+            finally:
+                retry.enable()
+            selected = sorted(missing)
+            count = f"Без оценки: {len(missing)}. С готовым результатом: {len(scored)}."
+            note.set_text(count)
+            action, title = "Досчитать", "Досчитать задачи без оценки?"
+        if not selected:
+            retry.set_visibility(False)
+            return
+        confirm_dialog(title, [
+            f"Прогон {run.id}. {count}",
             (f"Будет поднята версия MLSC {current.version_id}, резерв {request['gpu']} GPU."
              if current.own_model else "Будут повторены задачи Oracle." if current.inference == "oracle" else "Будет заново создан прокси OpenRouter." if current.inference == "openrouter" else "Будет использована готовая сессия модели."),
             "Результаты новых попыток появятся в том же прогоне. После исполнения замер будет пересчитан.",
-        ], lambda: ctx.benches.retry_failed(run.id, selected, access=ctx.access), button="Повторить")
+        ], lambda: ctx.benches.retry_failed(run.id, selected, access=ctx.access), button=action)
 
     note = ui.label("читаю workflows…").classes("text-xs opacity-70")
     table = ui.table(columns=TASK_COLUMNS, rows=[], row_key="task").classes("w-full").props("dense flat").mark("bench-tasks")
@@ -1921,7 +1943,14 @@ def _tasks_section(ctx: AppContext, run: BenchRun, s3_base: str) -> Callable[[],
         failures = len(failed_selection(results))
         if not current.active:
             ctx.store.update_bench(run.id, failed_attempts=failures)
-            retry.set_visibility(bool(failures and (current.version_id or current.inference in {"openrouter", "oracle"}) and ctx.store.request(run.id)))
+            state["materialized"] = bool(run.dir and (Path(run.dir) / "out/.fleet/tasks.json").is_file())
+            if state["materialized"]:
+                planned = tasks_total(Path(run.dir))
+                retry.set_text("Досчитать задачи без оценки")
+                incomplete = planned is None or sum(r.status == "completed" for r in results.values()) < planned
+            else:
+                incomplete = bool(failures)
+            retry.set_visibility(bool(incomplete and (current.version_id or current.inference in {"openrouter", "oracle"}) and ctx.store.request(run.id)))
         state["results"] = results
         state["rows"] = _task_rows(tasks, results, now)
         render()

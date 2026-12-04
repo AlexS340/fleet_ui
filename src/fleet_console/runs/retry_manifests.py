@@ -51,7 +51,7 @@ def manifest_uri(root: Path, path: Path) -> str:
 
 
 def recover(root: Path, expected: set[str], scored: set[str], retried: set[str],
-            cleared_errors: set[str] | None = None) -> list[str]:
+            cleared_errors: set[str] | None = None, *, manual_retry: bool = False) -> list[str]:
     """Сверить полный состав из материализации. Применяется при остановленной выдаче."""
     if (root / "agents_limit").read_text().strip() != "0":
         raise ValueError("Для сверки необходим подтверждённый нулевой лимит")
@@ -65,13 +65,16 @@ def recover(root: Path, expected: set[str], scored: set[str], retried: set[str],
     if set(found) != expected or not scored <= expected:
         raise ValueError("Состав манифестов расходится с исходной материализацией")
     errors = {uri for uri, path in found.items() if path.parent.name == "submit_errors"}
-    if errors - scored != (cleared_errors or set()):
+    if not manual_retry and errors - scored != (cleared_errors or set()):
         raise ValueError("Список спорных отправок изменился после сверки")
     moves = []
     retry = []
     for uri, path in found.items():
         folder = path.parent.name
-        if uri in scored and folder in {"pending", "submit_errors"}:
+        if manual_retry and uri in scored and folder != "completed":
+            # The submitter reclaims submitted manifests when pending runs low.
+            destination = root / "completed" / path.name
+        elif uri in scored and folder in {"pending", "submit_errors"}:
             destination = root / "submitted" / path.name
         elif uri not in scored and folder != "pending":
             if uri in retried and folder != "submit_errors":
@@ -95,7 +98,9 @@ if __name__ == "__main__":
         print(json.dumps(sorted(manifest_uri(root, p) for p in manifest_files(root / "submit_errors"))))
     else:
         selection = json.load(sys.stdin)
-        if sys.argv[2:] == ["recover"]:
+        if sys.argv[2:] == ["unscored"]:
+            recover(root, set(selection["expected"]), set(selection["scored"]), set(), manual_retry=True)
+        elif sys.argv[2:] == ["recover"]:
             moved = recover(root, set(selection["expected"]), set(selection["scored"]), set(selection["retried"]),
                             set(selection["cleared_errors"]))
             print(json.dumps({"retried": moved}))

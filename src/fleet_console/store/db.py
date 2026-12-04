@@ -308,7 +308,7 @@ class BenchRun:
     version_id: int | None = None
     error: str = ""
     manual: int = 0  # ручные правки конфига в каталоге прогона
-    retry_selection: str = ""  # снимок последних FAILED (путь в S3 → номер попытки)
+    retry_selection: str = ""  # JSON: список URI без оценки или прежний словарь FAILED (путь → попытка)
     wait_resource: int = 0
     published_at: str = ""
     failed_attempts: int | None = None
@@ -645,7 +645,7 @@ class Store:
                 raise ValueError("Для увеличения числа реплик не хватает квоты GPU")
             self.conn.execute("UPDATE requests SET gpu=? WHERE id=?", (gpu, request_id))
 
-    def queue_failed_attempts(self, run_id: str, selection: dict[str, int]) -> None:
+    def queue_failed_attempts(self, run_id: str, selection: dict[str, int] | list[str]) -> None:
         with self.conn:
             cur = self.conn.execute("UPDATE requests SET state='queued' WHERE id=? AND state='released' AND kind='bench'", (run_id,))
             if not cur.rowcount:
