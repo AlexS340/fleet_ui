@@ -661,6 +661,24 @@ async def test_import_oracle_selects_mode_and_judge(user: User, judge):
     assert spec.oracle and spec.model_name == judge and spec.agents_per_replica == 15
 
 
+async def test_choose_oracle_judge_recipe(user: User):
+    ctx = fakes.CTX
+    await ctx.manager.prepare("master")
+    await user.open("/runs")
+    user.find("Запустить бенч").click()
+    user.find(marker="oracle-run").click()
+    selector = next(iter(user.find(marker="oracle-judge-source").elements))
+    selector.set_value("recipe:glm")
+    await user.should_see("Сервис поднимет судью")
+    user.find("Превью и preflight").click()
+    await user.should_see("Что и где будет запущено")
+    assert any("Судья MLSC" in row.values() for table in user.find(kind=ui.table).elements for row in table.rows)
+    directory, = ctx.paths.runs.iterdir()
+    spec = BenchSpec.from_json((directory / "spec.json").read_text())
+    assert spec.launch_judge and spec.recipe == "glm" and spec.judge_model != spec.recipe
+    assert spec.result_model == spec.agent == "oracle"
+
+
 async def test_edit_uploaded_atlas_limits_without_losing_yaml(user: User):
     import yaml
     ctx = fakes.CTX

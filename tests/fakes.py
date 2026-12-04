@@ -233,14 +233,16 @@ def make_worktree(root: Path) -> Path:
 
 
 def resolve_oracle(data, overrides):
-    if overrides.get("++experiment.inference") != "oracle":
+    managed = overrides.get("++experiment.inference") == "litellm" and "++harbor_job.verifier.env.JUDGE_MODEL" in overrides
+    if not managed and overrides.get("++experiment.inference") != "oracle":
         return
     import json
     from fleet_console.compose.preflight import STEPS_COMMON
-    model = json.loads(overrides["++experiment.model_name"])
+    model = overrides["mlsc.served_model_name"] if managed else json.loads(overrides["++experiment.model_name"])
     parallel = int(overrides["++create_agent_limit.initial_limit"])
-    data.pop("mlsc")
-    data["experiment"].update(inference="oracle", model_name=model, jobs=1, agents_per_replica=parallel)
+    if not managed:
+        data.pop("mlsc")
+    data["experiment"].update(inference="litellm" if managed else "oracle", model_name=model, jobs=1, agents_per_replica=parallel)
     data["harbor_job"]["agents"] = [{"name": "oracle"}]
     if "++harbor_job.verifier.env.JUDGE_MODEL" in overrides:
         data["harbor_job"]["verifier"] = {"env": {"JUDGE_MODEL": model, "JUDGE_BASE_URL": overrides["++harbor_job.verifier.env.JUDGE_BASE_URL"]}}

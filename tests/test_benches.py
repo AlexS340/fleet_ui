@@ -746,6 +746,32 @@ async def test_oracle_runs_without_model_lifecycle(h: Harness, judge: str):
     assert imported_judge(yaml.safe_load((Path(run.dir) / "exp.yaml").read_text()), {}) == judge
 
 
+@pytest.mark.parametrize("registered", [True, False])
+async def test_managed_oracle_judge(h: Harness, registered):
+    from fleet_console.connect.gateway import cluster_base_url
+    from fleet_console.compose.reuse import preset_from_run
+
+    h.submitter = "done"
+    h.settings.bench.requeue_rounds = 0
+    options = dict(agent="oracle", inference="oracle", launch_judge=True, model_name="",
+                   upstream=cluster_base_url(h.settings.cluster.litellm_gateway))
+    spec = h.spec(**options)
+    h.runner.on("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "curl",
+                stdout=json.dumps({"data": [{"id": spec.judge_model}] if registered else []}))
+    run = await h.start(**options)
+    assert run.own_model and run.version_id == 1234 and run.model == spec.judge_model
+    assert run.preview["judge"] == spec.judge_model and h.store.request(run.id)["gpu"] == 1
+    if not registered:
+        assert run.status == "attention" and "отсутствует модель-судья" in run.error
+        assert "launch" not in h.stages
+        return
+    assert run.status == "done", run.error
+    assert [s.stage for s in h.mgr.stages(run.id)] == plan(True, 0)
+    assert h.configuration["application_version_states"]["1234"]["current"] == 0
+    repeat = preset_from_run(await h.mgr.spec_of(run), spec.run_dir, name="again", sha=spec.sha)
+    assert repeat.launch_judge and repeat.model == spec.recipe and repeat.agent == "oracle"
+
+
 async def test_oracle_requires_available_judge(h: Harness):
     from fleet_console.connect.gateway import cluster_base_url
     h.runner.on("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "curl", stdout='{"data":[]}')

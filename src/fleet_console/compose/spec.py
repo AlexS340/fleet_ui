@@ -122,6 +122,7 @@ class BenchSpec:
     mlsc_base_url: str = ""
     repeats: int = 1
 
+    launch_judge: bool = False
     upstream: str = ""
     instance_type: str = ""
     wait_resource: bool = False
@@ -130,7 +131,9 @@ class BenchSpec:
     reasoning_agents: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.wait_resource and not self.uses_mlsc:
+        if self.launch_judge and (not self.oracle or not self.recipe or not self.isolate_model):
+            raise ValueError("Для запуска судьи нужны режим Oracle и рецепт MLSC с отдельным именем модели")
+        if self.wait_resource and (not self.uses_mlsc or self.oracle):
             raise ValueError("Ожидание ресурса доступно для модели MLSC")
         if self.oracle:
             if self.agent != "oracle" or self.session or self.jobs != 1 or self.agents_per_replica < 1:
@@ -148,7 +151,11 @@ class BenchSpec:
 
     @property
     def uses_mlsc(self) -> bool:
-        return not (self.openrouter or self.oracle)
+        return self.launch_judge or not (self.openrouter or self.oracle)
+
+    @property
+    def judge_model(self) -> str:
+        return self.effective_model if self.launch_judge else self.model_name
 
     def gpu_problem(self, resolved: dict) -> str:
         if not self.instance_type or not self.uses_mlsc or self.session:
@@ -233,7 +240,7 @@ class BenchSpec:
 
     @property
     def effective_model(self) -> str:
-        if self.oracle:
+        if self.oracle and not self.launch_judge:
             return self.model_name or "oracle"
         if self.openrouter:
             return self.model_name
@@ -281,7 +288,8 @@ class BenchSpec:
             (f"  workflow_prefix: {workflow_prefix(bench)}" + "   # h-<benchmark>, очищен сервисом: имя workflow Argo")
             if (bench := self.benchmark())
             else "  workflow_prefix: h-${harbor_dataset.benchmark}",
-            f"  inference: {self.inference}",
+            f"  inference: {'litellm' if self.launch_judge else self.inference}",
+            *(["  launch_judge: true"] if self.launch_judge else []),
             "",
             "execution:",
             f"  task_limit: {self.task_limit if self.task_limit else 'null'}            # null — все задачи датасета",
@@ -290,7 +298,7 @@ class BenchSpec:
         if self.uses_mlsc and self.model_name and not self.session:
             body["mlsc"] = {"served_model_name": self.model_name}
         harbor_job = dict(self.harbor_job)
-        if self.oracle and self.model_name:
+        if self.oracle and self.judge_model:
             verifier = dict(harbor_job.get("verifier") or {})
             verifier["env"] = dict(verifier.get("env") or {}, JUDGE_MODEL="${experiment.model_name}", JUDGE_BASE_URL=self.upstream)
             harbor_job["verifier"] = verifier
@@ -361,19 +369,20 @@ class BenchSpec:
         if self.openrouter:
             values += [f"openrouter.resource_id={self.proxy_id}", f"openrouter.state_file={self.run_dir / 'proxy.json'}",
                        f"openrouter.upstream_url={self.upstream}", "openrouter.rewrite_v1=false"]
-        elif self.oracle:
+        if self.oracle:
             values += [
-                "++experiment.inference=oracle", "++experiment.jobs=1",
+                f"++experiment.inference={'litellm' if self.launch_judge else 'oracle'}", "++experiment.jobs=1",
                 f"++experiment.agents_per_replica={self.agents_per_replica}",
-                f"++experiment.model_name={json.dumps(self.effective_model)}",
                 "++create_agent_limit._target_=fleet.agent_limit.AgentLimitCreate",
                 "++create_agent_limit.namespace=${system.namespace}", "++create_agent_limit.pod_name=${system.submitter_pod}",
                 "++create_agent_limit.run_id=${experiment.run_id}", f"++create_agent_limit.initial_limit={self.agents_per_replica}",
             ]
-            if self.model_name:
+            if not self.launch_judge:
+                values.append(f"++experiment.model_name={json.dumps(self.effective_model)}")
+            if self.judge_model:
                 values += ["++harbor_job.verifier.env.JUDGE_MODEL=${experiment.model_name}",
                            f"++harbor_job.verifier.env.JUDGE_BASE_URL={self.upstream}"]
-        else:
+        if self.uses_mlsc:
             values.append(f"mlsc.version_id_file={self.version_id_file}")
             if self.instance_type and not self.session:
                 if self.instance_type not in gpu_instance_types(self.worktree):
@@ -387,10 +396,10 @@ class BenchSpec:
             elif self.effective_model:
                 values.append(f"mlsc.served_model_name={self.effective_model}")
             if self.isolate_model:
-                values.append("experiment.model_name=${mlsc.served_model_name}")
+                values.append(("++" if self.launch_judge else "") + "experiment.model_name=${mlsc.served_model_name}")
         if self.wait_resource:
             values += ["++mlsc.create_agent_limit.initial_limit=0", "system.submitter_launch.max_retries=0"]
-        if not self.uses_mlsc:
+        if self.oracle or self.openrouter:
             values += [f"system.workflow_builder.model_label={self.result_model}",
                        f"system.submitter_launch.model_name={self.result_model}",
                        f"system.pod_upload.model_label={self.result_model}",

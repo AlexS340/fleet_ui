@@ -387,7 +387,7 @@ class BenchManager:
         try:
             args = [str(spec.worktree / ".venv/bin/python"), "-I", "-B", str(probe)]
             if spec.oracle:
-                args.extend([spec.model_name, cluster_base_url(self.settings.cluster.litellm_gateway)])
+                args.extend([spec.judge_model, cluster_base_url(self.settings.cluster.litellm_gateway)])
             result = await self.runner.run(
                 args,
                 cwd=spec.worktree, env=DUMMY_ENV, timeout=300, stdin=json.dumps({"materialize": materialize, "task_limit": spec.task_limit}),
@@ -479,7 +479,7 @@ class BenchManager:
         now = self.clock()
         run = BenchRun(
             id=spec.run_id, status="queued", created_at=_iso(now), preset=spec.preset, ref=ref, sha=spec.sha,
-            worktree=str(spec.worktree), dir=str(spec.run_dir), recipe=spec.recipe, model="oracle" if spec.oracle else spec.effective_model or preview.model,
+            worktree=str(spec.worktree), dir=str(spec.run_dir), recipe=spec.recipe, model="oracle" if spec.oracle and not spec.launch_judge else spec.effective_model or preview.model,
             agent=spec.agent, dataset=spec.dataset if isinstance(spec.dataset, str) else spec.dataset.model_dump_json(),
             jobs=spec.effective_jobs, agents_per_replica=spec.agents_per_replica, task_limit=spec.task_limit, inference=actual.inference,
             wait_resource=int(spec.wait_resource), session_id=spec.session.id if spec.session else None, stage="preflight", preview_json=preview.to_json(),
@@ -1079,7 +1079,7 @@ class BenchManager:
             self.store.update_bench(run_id, requeues=run.requeues + 1, stage=stages[next_index])
         if ok and stage == "stop_llm":
             await self._wait_for_gpu_release(run_id)
-        if ok and stage == "upload" and not spec.uses_mlsc:
+        if ok and stage == "upload" and (spec.oracle or spec.openrouter):
             self.store.update_bench(run_id, agent_limit=spec.agents_per_replica)
         if ok and stage == "measure":
             await self.save_measurement(run_id)
@@ -1123,7 +1123,8 @@ class BenchManager:
         if spec.oracle:
             if stage in {"upload", "launch", "execute", "requeue"} and (problem := await judge_availability(spec, self.runner, self.settings)):
                 raise BenchError(problem)
-            return
+            if not spec.launch_judge:
+                return
         if spec.openrouter:
             if stage in {"upload", "launch", "execute", "requeue", "retry_limit"} and not proxy.owner(spec).alive():
                 raise BenchError("Процесс OpenRouter завершился. Остановите прогон для очистки")
@@ -1185,8 +1186,11 @@ class BenchManager:
                 raise
             self.store.finish_bench_stage(sid, 0)
             return True
+        if spec.launch_judge and stage == "upload":
+            if problem := await judge_availability(spec, self.runner, self.settings):
+                raise BenchError(problem)
         env = self.env_for_fleet()
-        if spec.oracle:
+        if spec.oracle and not spec.launch_judge:
             env["MLSC_TOKEN"] = DUMMY_ENV["MLSC_TOKEN"]  # импортированный mlsc/common может ссылаться на oc.env
         if spec.openrouter:
             env["OPENROUTER_TOKEN"] = "unused"

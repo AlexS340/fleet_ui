@@ -57,6 +57,7 @@ class Preset(BaseModel):
     dataset: str | DatasetRef  # harbor/dataset по имени или путь + benchmark
     resources: Resources = Field(default_factory=Resources)
     execution: Execution = Field(default_factory=Execution)
+    launch_judge: bool = False
     inference: Literal["litellm", "nginx", "openrouter", "oracle"] = "litellm"
     harbor_job: dict[str, Any] = Field(default_factory=dict)  # поверх harbor_job: таймауты и т. п.
     overrides: list[str] = Field(default_factory=list)  # сырые overrides fleet, как в «Дополнительно»
@@ -118,7 +119,7 @@ def compatibility(preset: Preset, groups: dict[str, list[str]], steps: list[str]
     problems: list[str] = []
     model_group = ("openrouter", "common") if preset.inference == "openrouter" else ("mlsc/model", preset.model)
     for group, member in (model_group, ("harbor/agent", preset.agent), ("execution", preset.execution.profile)):
-        if group == "mlsc/model" and preset.inference == "oracle":
+        if group == "mlsc/model" and preset.inference == "oracle" and not preset.launch_judge:
             continue
         if member not in groups.get(group, []):
             problems.append(f"в ревизии нет {group}={member}")

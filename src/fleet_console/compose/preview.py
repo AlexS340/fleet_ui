@@ -75,6 +75,7 @@ class Preview:
             ("Ревизия fleet", self.revision),
             ("Кластер", self.cluster),
             ("Судья", self.judge or "Без судьи") if self.inference == "oracle" else
+            ("Судья MLSC", f"{self.judge} · {model_src}") if self.agents == ["oracle"] and self.judge else
             ("Модель", self.model if self.inference == "openrouter" else f"{self.model} · образ {self.model_image or '?'} · очередь {self.queue or '?'} · {model_src}"),
             *([("Приоритет джобы", self.job_priority)] if self.job_priority and not self.session else []),
             ("GPU", "0 для инференса" if self.inference in {"openrouter", "oracle"} else f"{self.replicas} × {self.instance_type or '?'}{gpu}"),
@@ -149,7 +150,8 @@ def from_resolved(
         judge=str(_get(harbor_job, "verifier", "env", "JUDGE_MODEL", default="") or ""),
         gpu_per_instance=0 if "openrouter" in resolved or experiment.get("inference") == "oracle" else gpu_in(job.get("instance_type_name")),
         inference=str(experiment.get("inference") or "litellm"),
-        gateway=str(gateway),
+        gateway=str(_get(harbor_job, "verifier", "env", "JUDGE_BASE_URL", default=gateway)
+                    if any(a.get("name") == "oracle" for a in harbor_job.get("agents") or [] if isinstance(a, dict)) else gateway),
         agents=[str(a.get("name", "?")) for a in harbor_job.get("agents") or [] if isinstance(a, dict)],
         agent_image=str(system.get("agent_image") or ""),
         benchmark=str(_get(resolved, "harbor_dataset", "benchmark", default="") or ""),

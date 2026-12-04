@@ -67,7 +67,13 @@ def imported_overrides(spec: BenchSpec, original: Preset) -> BenchSpec:
             edits[key] = "null" if current is None else str(current)
     if spec.repeats != original.execution.repeats:
         edits["++system.materialize.repeats"] = "${experiment.repeats}"
-    if spec.uses_mlsc and spec.recipe != original.model:
+    if spec.launch_judge:
+        refs = dependencies(original.config_files["exp.yaml"])
+        if "mlsc/common.yaml" not in refs:
+            edits["+mlsc@mlsc"] = "common"
+        key = "mlsc/model" if any(p.startswith("mlsc/model/") for p in refs) else "+mlsc/model"
+        edits[key] = spec.recipe
+    elif spec.uses_mlsc and spec.recipe != original.model:
         edits["mlsc/model"] = spec.recipe
     if isinstance(spec.dataset, str) and spec.dataset != original.dataset:
         edits["harbor/dataset"] = spec.dataset
@@ -97,7 +103,7 @@ def preset_from_run(spec: BenchSpec, directory: Path, *, name: str, sha: str) ->
     return Preset(
         name=name, fleet=FleetRef(ref=sha), model=spec.recipe, model_name=spec.model_name, agent=spec.agent,
         reasoning_effort=spec.reasoning_effort, wait_resource=spec.wait_resource,
-        dataset=spec.dataset, inference=spec.inference, resources=Resources(
+        dataset=spec.dataset, inference=spec.inference, launch_judge=spec.launch_judge, resources=Resources(
             jobs=spec.jobs, agents_per_replica=spec.agents_per_replica, instance_type=spec.instance_type),
         execution=Execution(profile=spec.profile, task_limit=spec.task_limit, repeats=spec.repeats), harbor_job=spec.harbor_job,
         overrides=list(spec.extra), config_files=config_files, base_preset=spec.preset,

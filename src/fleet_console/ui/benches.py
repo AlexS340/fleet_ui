@@ -482,6 +482,12 @@ def _new_bench_dialog(
         if "common" in revision.profile.groups.get("openrouter", []) and "openrouter" in revision.profile.groups.get("mode", []):
             model_options["openrouter"] = "OpenRouter"
         oracle = ui.checkbox("Оракл-прогон").mark("oracle-run")
+        def judge_choices(recipes):
+            return {"existing": "Уже работающая модель LiteLLM (необязательно)"} | {
+                OWN_MODEL_PREFIX + recipe: f"Поднять по рецепту {recipe}" for recipe in recipes
+            }
+        judge_source = ui.select(judge_choices(groups.get("mlsc/model", [])), value="existing",
+                                 label="Модель для проверки ответа", with_input=True).classes("w-full").mark("oracle-judge-source")
         judge = ui.input("Модель-судья LiteLLM", placeholder="Без судьи").props("stack-label").classes("w-full").mark("oracle-judge")
         with ui.row().classes("w-full gap-3 flex-wrap items-end") as model_fields:
             model_select = ui.select(model_options, value=next(iter(model_options), None), label="Модель", with_input=True).classes("flex-1 min-w-[18rem]")
@@ -596,9 +602,11 @@ def _new_bench_dialog(
                     initial_limit = (document.get("create_agent_limit") or {}).get("initial_limit")
                     if type(initial_limit) is int and initial_limit > 0:
                         parallel = initial_limit
+                managed_judge = imported_oracle and experiment.get("launch_judge") is True and "mlsc/model" in members
                 preset = Preset(
                     name=Path(name).stem, fleet=FleetRef(ref=revision.info.sha),
-                    model="oracle" if imported_oracle else "openrouter" if router else session.recipe if session else members.get("mlsc/model", selected_recipe),
+                    launch_judge=managed_judge,
+                    model="oracle" if imported_oracle and not managed_judge else "openrouter" if router else session.recipe if session else members.get("mlsc/model", selected_recipe),
                     model_name=judge_name if imported_oracle else (router_model.value if router else model_name.value) or "",
                     agent=members.get("harbor/agent", agent_select.value),
                     dataset=members.get("harbor/dataset") or dataset_value(),
@@ -727,7 +735,8 @@ def _new_bench_dialog(
             custom_row.set_visibility(admin and is_path_dataset() and not (selected_mapping and selected_mapping.name in local_items))
             router = model_select.value == "openrouter"
             model_fields.set_visibility(not oracle.value)
-            judge.set_visibility(oracle.value)
+            judge_source.set_visibility(oracle.value)
+            judge.set_visibility(oracle.value and judge_source.value == "existing")
             agent_select.set_visibility(not oracle.value)
             wait_resource.set_visibility(not router and not oracle.value)
             effort.set_visibility(not oracle.value)
@@ -741,6 +750,11 @@ def _new_bench_dialog(
             queue.set_visibility(bool(model_select.value) and not is_session() and not router)
             n = int(jobs.value or 1)
             if oracle.value:
+                if str(judge_source.value).startswith(OWN_MODEL_PREFIX):
+                    recipe = judge_source.value[len(OWN_MODEL_PREFIX):]
+                    count = recipe_summary(revision.worktree, recipe).get("gpu_per_instance")
+                    gpu_label.set_text(f"Сервис поднимет судью на одну реплику и погасит после задач. GPU: {count or 'см. превью'}.")
+                    return
                 gpu_label.set_text("Harbor выполнит эталонное решение задачи. Дополнительных GPU для модели — 0.")
                 return
             if model_select.value not in model_select.options:
@@ -775,7 +789,7 @@ def _new_bench_dialog(
                 return {member: label_of(group, member) if member in groups.get(group, []) else f"{member} (файл прогона)"
                         for member in available.get(group, [])}
             recipes = {OWN_MODEL_PREFIX + m: label for m, label in choices("mlsc/model").items()}
-            options = ((model_select, recipes | model_options), (agent_select, {k: v for k, v in choices("harbor/agent").items() if k != "oracle"}),
+            options = ((judge_source, judge_choices(available.get("mlsc/model", []))), (model_select, recipes | model_options), (agent_select, {k: v for k, v in choices("harbor/agent").items() if k != "oracle"}),
                        (dataset_select, dataset_options(available.get("harbor/dataset", []))),
                        (profile, choices("execution")))
             for control, items in options:
@@ -787,7 +801,9 @@ def _new_bench_dialog(
             setup = preset
             local_groups = set_file_choices(preset.config_files if admin else {})
             oracle.set_value(preset.agent == "oracle" or preset.inference == "oracle")
-            judge.set_value(preset.model_name if oracle.value else "")
+            judge_key = OWN_MODEL_PREFIX + preset.model if preset.launch_judge else "existing"
+            judge_source.set_value(judge_key if judge_key in judge_source.options else None)
+            judge.set_value(preset.model_name if oracle.value and not preset.launch_judge else "")
             key = SESSION_PREFIX + session_id if session_id else OWN_MODEL_PREFIX + preset.model
             if preset.inference == "openrouter":
                 key = "openrouter"
@@ -945,10 +961,14 @@ def _new_bench_dialog(
             route = str(inference.value)
             upstream = ""
             selected_name = (model_name.value or "").strip()
+            launch_judge = bool(oracle.value and str(judge_source.value).startswith(OWN_MODEL_PREFIX))
             if oracle.value:
-                recipe = route = "oracle"
-                selected_name = (judge.value or "").strip()
-                if selected_name:
+                if judge_source.value not in judge_source.options:
+                    raise BenchError("Выберите источник модели-судьи")
+                route = "oracle"
+                recipe = judge_source.value[len(OWN_MODEL_PREFIX):] if launch_judge else "oracle"
+                selected_name = "" if launch_judge else (judge.value or "").strip()
+                if launch_judge or selected_name:
                     upstream = cluster_base_url(ctx.settings.cluster.litellm_gateway)
             elif router:
                 recipe = route = "openrouter"
@@ -987,7 +1007,7 @@ def _new_bench_dialog(
                 agent="oracle" if oracle.value else str(agent_select.value), dataset=dataset, jobs=1 if oracle.value or router else int(jobs.value or 1), agents_per_replica=int(apr.value or 1),
                 task_limit=int(task_limit.value) if task_limit.value else None, profile=str(profile.value or "production"), inference=route,
                 wait_resource=bool(wait_resource.value and not (oracle.value or router)),
-                upstream=upstream, repeats=int(attempts), model_name=selected_name, harbor_job=harbor_job, instance_type=selected_type,
+                launch_judge=launch_judge, upstream=upstream, repeats=int(attempts), model_name=selected_name, harbor_job=harbor_job, instance_type=selected_type,
                 private_s3_root=private_root(ctx.settings), mlsc_base_url=ctx.settings.cluster.mlsc_base_url,
                 extra=tuple(overrides), pod=draft.spec.pod if draft.spec else "",
                 session=session, preset=base_preset, sha=revision.info.sha,
@@ -1062,7 +1082,7 @@ def _new_bench_dialog(
                 draft.drift = await _overlay_drift(ctx, spec, revision.info.sha)
                 draft.checks = run_checks(
                     secrets=ctx.benches.secrets(), personal_key=bool(ctx.benches.openrouter_keys.get(ctx.access.id)) if spec.openrouter else False,
-                    kube=ctx.kube_status, profile=revision.profile, own_model=spec.uses_mlsc and spec.session is None, oracle=spec.oracle, openrouter=spec.openrouter, resolved=draft.resolved,
+                    kube=ctx.kube_status, profile=revision.profile, own_model=spec.uses_mlsc and spec.session is None, oracle=spec.oracle and not spec.launch_judge, openrouter=spec.openrouter, resolved=draft.resolved,
                     resolve_error=draft.resolve_error, datasets_root=ctx.settings.datasets_root_path(),
                     registry_root=materialize_root(draft.resolved, ctx.settings.datasets_root_path(), spec.worktree),
                     mappings=mappings, registry_errors=registry_errors,
@@ -1179,8 +1199,9 @@ def _new_bench_dialog(
                 lines[4] = "Материализация → прокси OpenRouter → сабмит и исполнение → удаление прокси и Secret → замер"
             if spec.oracle:
                 lines[:2] = [f"Oracle × {spec.dataset_label} · параллельных агентов {spec.agents_per_replica}",
-                             f"Судья · {spec.model_name or 'без судьи'}. Дополнительных GPU для модели — 0."]
-                lines[4] = "стадии: " + " → ".join(plan(False, ctx.settings.bench.requeue_rounds))
+                             (f"Судья · {spec.recipe} · {gpu} GPU. Console поднимет и погасит модель." if spec.launch_judge else
+                              f"Судья · {spec.model_name or 'без судьи'}. Дополнительных GPU для модели — 0.")]
+                lines[4] = "стадии: " + " → ".join(plan(spec.launch_judge, ctx.settings.bench.requeue_rounds))
             if preview.job_priority and not spec.session:
                 lines.insert(2, f"приоритет джобы {preview.job_priority}")
             if preview.queue and not spec.session:
@@ -1229,10 +1250,10 @@ def _new_bench_dialog(
         effort.on_value_change(lambda _: mark_model_config_changed() if not busy.visible else None)
         preset_select.on_value_change(lambda e: apply_preset(e.value))
         dataset_select.on_value_change(lambda e: fill_from_registry(e.value))
-        for element in (oracle, model_select, dataset_select, jobs, gpu_type, apr):
+        for element in (oracle, judge_source, model_select, dataset_select, jobs, gpu_type, apr):
             element.on_value_change(lambda _: refresh_gpu())
         model_select.on_value_change(lambda _: load_on_select())
-        for element in (oracle, judge, model_select, router_model, model_name, priority, queue, extra, agent_select, dataset_select,
+        for element in (oracle, judge_source, judge, model_select, router_model, model_name, priority, queue, extra, agent_select, dataset_select,
                         custom_path, custom_benchmark, custom_mapping, jobs, gpu_type, apr, task_limit, repeats, profile, inference, harbor_job_text):
             element.on_value_change(lambda _: mark_model_config_changed())
         carry_files.on_value_change(lambda _: (sync_manual_fields(), mark_model_config_changed()))
@@ -1705,7 +1726,7 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
         status.classes(add=color, remove=None if color else "text-negative")
         facts.set_text(" · ".join([
             f"ревизия {run.ref}@{run.sha[:8]}" if run.ref and run.ref != run.sha else f"ревизия {run.sha[:8]}",
-            f"Oracle · судья {run.preview.get('judge') or 'отсутствует'}" if run.inference == "oracle" else
+            f"Oracle · судья {run.preview.get('judge') or 'отсутствует'}" + (f" · версия MLSC {run.version_id}" if run.version_id else "") if run.agent == "oracle" else
             "OpenRouter" if run.inference == "openrouter" else f"version_id {run.version_id if run.version_id is not None else '—'}" + (f" (сессия {run.session_id})" if run.session_id else ""),
             f"начат {_when(run.started_at)}",
             f"завершён {_when(run.finished_at)}" if run.finished_at else _duration(run),
