@@ -41,6 +41,25 @@ async def test_catalog_uses_stdin_and_reports_upstream_errors(monkeypatch):
         gateway.origin()
 
 
+async def test_catalog_excludes_wildcard_routes_without_guessing_model_ids():
+    deepseek = "deepseek/deepseek-v4-flash"
+    pattern = "*/openai/gpt-4o-mini"
+    data = [{"id": pattern + deepseek}, pattern + "google/gemini-4-hydrogen", "openai/*",
+            {"id": deepseek, "reasoning": {"supported_efforts": ["high"]}}, "openai/gpt-4o-mini"]
+    runner = FakeRunner()
+    runner.on("curl", stdout=json.dumps({"data": data}) + "\n200")
+    assert await gateway.catalog(runner, gateway.DEFAULT_ORIGIN, "test-key", "") == {
+        deepseek: ("high",), "openai/gpt-4o-mini": (),
+    }
+
+
+async def test_catalog_explains_when_gateway_lists_only_wildcard_routes():
+    runner = FakeRunner()
+    runner.on("curl", stdout='{"data":[{"id":"*/openai/gpt-4o-minideepseek/deepseek-v4-flash"}]}\n200')
+    with pytest.raises(ValueError, match="шаблоны"):
+        await gateway.models(runner, gateway.DEFAULT_ORIGIN, "test-key", "")
+
+
 @pytest.fixture
 def router(tmp_path):
     h = Harness(tmp_path)

@@ -54,14 +54,20 @@ async def catalog(runner: Runner, upstream: str, token: str, proxy: str) -> dict
     if not isinstance(payload.get("data"), list):
         raise ValueError("Некорректный ответ каталога OpenRouter")  # noqa: TRY004 — ошибка данных шлюза
     result = {}
+    has_wildcards = False
     for item in payload["data"]:
         model = item.get("id") if isinstance(item, dict) else item
         if not isinstance(model, str) or not model or not model.isprintable() or "${" in model:
+            continue
+        if "*" in model:
+            has_wildcards = True
             continue
         if isinstance(item, dict):
             result[model] = router_efforts(item)
         else:
             result.setdefault(model, ())
+    if has_wildcards and not result:
+        raise ValueError("Шлюз вернул шаблоны маршрутов. В каталоге нет ID конкретных моделей")
     return dict(sorted(result.items()))
 
 
