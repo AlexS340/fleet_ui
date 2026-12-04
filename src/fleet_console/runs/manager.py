@@ -1201,6 +1201,9 @@ class BenchManager:
             if problem := await judge_availability(spec, self.runner, self.settings):
                 raise BenchError(problem)
         env = self.env_for_fleet()
+        if stage == "upload":
+            # macOS tar otherwise adds binary AppleDouble files to Fleet's *.yaml queue.
+            env["COPYFILE_DISABLE"] = "1"
         if spec.oracle and not spec.launch_judge:
             env["MLSC_TOKEN"] = DUMMY_ENV["MLSC_TOKEN"]  # импортированный mlsc/common может ссылаться на oc.env
         if spec.openrouter:

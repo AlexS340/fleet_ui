@@ -24,7 +24,19 @@ def alive_runs(root, proc):
 def yaml_count(folder):
     try:
         with os.scandir(folder) as entries:
-            return sum(entry.name.endswith(".yaml") and entry.is_file() for entry in entries)
+            count = 0
+            for entry in entries:
+                if not entry.name.endswith(".yaml") or not entry.is_file():
+                    continue
+                if entry.name.startswith("._"):
+                    try:
+                        with open(entry.path, "rb") as source:
+                            if source.read(8) == bytes.fromhex("00051607 00020000"):
+                                continue
+                    except FileNotFoundError:
+                        continue  # the submitter moved this entry while we were counting
+                count += 1
+            return count
     except FileNotFoundError:
         return 0
 

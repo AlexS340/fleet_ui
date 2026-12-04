@@ -227,6 +227,8 @@ async def test_bench_runs_all_stages_on_own_model(h: Harness) -> None:
     own = h.store.get_run(run.id)
     assert own and own.version_id == 1234 and "запущен сервисом" in own.note
     envs = [meta["env"] for argv, meta in h.runner.calls if argv[:2] == ("uv", "run")]
+    upload_env = next(meta["env"] for argv, meta in h.runner.calls if any("system.pod_upload]" in arg for arg in argv))
+    assert upload_env["COPYFILE_DISABLE"] == "1"
     assert envs[0]["MLSC_TOKEN"] == "fleet-console-dummy" and envs[2]["MLSC_TOKEN"] == "tok" and envs[2]["FLEET_DATASETS_ROOT"].endswith("data")
     assert run.counters["submitter_alive"] is False and run.counters["completed"] == 7 and run.agent_limit is None  # версии 1234 в MLSC-фейке нет: лимит не трогали
     actions = [e.action for e in h.store.events()]
@@ -678,6 +680,7 @@ def test_retry_manifest_selection_is_exact_and_resumable(tmp_path):
         }}))
 
     manifest(submitted, "failed")
+    (submitted / "._failed.yaml").write_bytes(bytes.fromhex("0005160700020000"))
     manifest(submitted, "completed")
     manifest(pending, "unrelated")
     with pytest.raises(ValueError):
@@ -687,7 +690,7 @@ def test_retry_manifest_selection_is_exact_and_resumable(tmp_path):
     for _ in range(2):
         prepare(root, {"s3://b/failed"}, {"s3://b/completed"})
     assert [p.name for p in pending.iterdir()] == ["failed.yaml"]
-    assert [p.name for p in submitted.iterdir()] == ["completed.yaml"]
+    assert {p.name for p in submitted.iterdir()} == {"completed.yaml", "._failed.yaml"}
 
 
 async def test_poll_timeout_recovers_but_zero_replicas_requires_attention(h, monkeypatch):

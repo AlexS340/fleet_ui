@@ -9,6 +9,15 @@ from pathlib import Path
 import yaml
 
 
+def manifest_files(folder: Path):
+    for path in folder.glob("*.yaml"):
+        if path.name.startswith("._"):
+            with path.open("rb") as source:
+                if source.read(8) == bytes.fromhex("00051607 00020000"):
+                    continue
+        yield path
+
+
 def prepare(root: Path, failed: set[str], completed: set[str]) -> None:
     pending = root / "pending"
     submitted = root / "submitted"
@@ -17,7 +26,7 @@ def prepare(root: Path, failed: set[str], completed: set[str]) -> None:
     found: set[str] = set()
     moves: list[Path] = []
     for folder in (pending, submitted):
-        for path in folder.glob("*.yaml"):
+        for path in manifest_files(folder):
             uri = manifest_uri(root, path)
             if folder == submitted and uri in completed:
                 continue
@@ -48,7 +57,7 @@ def recover(root: Path, expected: set[str], scored: set[str], retried: set[str],
         raise ValueError("Для сверки необходим подтверждённый нулевой лимит")
     found = {}
     for folder in ("pending", "submitted", "completed", "submit_errors"):
-        for path in (root / folder).glob("*.yaml"):
+        for path in manifest_files(root / folder):
             uri = manifest_uri(root, path)
             if uri not in expected or uri in found:
                 raise ValueError("Расхождение между манифестами сабмиттера и исходным прогоном")
@@ -83,7 +92,7 @@ def recover(root: Path, expected: set[str], scored: set[str], retried: set[str],
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     if sys.argv[2:] == ["errors"]:
-        print(json.dumps(sorted(manifest_uri(root, p) for p in (root / "submit_errors").glob("*.yaml"))))
+        print(json.dumps(sorted(manifest_uri(root, p) for p in manifest_files(root / "submit_errors"))))
     else:
         selection = json.load(sys.stdin)
         if sys.argv[2:] == ["recover"]:
