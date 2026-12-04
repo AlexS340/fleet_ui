@@ -46,7 +46,7 @@ async def test_mlsc_token_goes_through_stdin_and_pod_is_found_by_deployment() ->
 
 
 @pytest.mark.parametrize("returncode,stderr,reason", [
-    (-2, "", "код -2"), (1, "PRIVATE-STDERR", "код 1"), (0, "", "некорректный JSON"),
+    (-1, "таймаут 60 с", "таймаут 60 с"), (-2, "", "код -2"), (1, "PRIVATE-STDERR", "код 1"), (0, "", "некорректный JSON"),
 ])
 async def test_mlsc_read_errors_exclude_command_and_response(returncode, stderr, reason) -> None:
     runner = FakeRunner()
@@ -59,7 +59,7 @@ async def test_mlsc_read_errors_exclude_command_and_response(returncode, stderr,
     ):
         with pytest.raises(RuntimeError) as failure:
             await request
-        assert str(failure.value) == f"{operation} завершилось с ошибкой ({reason})"
+        assert str(failure.value) == (f"{operation}: {reason}" if returncode == -1 else f"{operation} завершилось с ошибкой ({reason})")
 
 
 def test_nginx_upstreams() -> None:
@@ -71,7 +71,23 @@ def test_submitter_parse() -> None:
     assert (a.run_id, a.limit, a.pending, a.submitted, a.completed, a.alive) == ("run-a", 40, 12, 30, 5, True)
     assert a.log_at == datetime.fromtimestamp(1761022800, tz=timezone.utc)
     assert b.limit is None and not b.alive
-    assert "submit_workflows[.]py" in submitter.SCRIPT  # grep не должен находить собственную команду
+
+
+def test_scoped_submitter_snapshot_counts_quarantine_and_exact_process(tmp_path):
+    from fleet_console.observe.submitter_snapshot import snapshot
+
+    root, proc = tmp_path / "manifests", tmp_path / "proc"
+    run = root / "run-a"
+    (run / "pending").mkdir(parents=True)
+    (run / "submit_errors").mkdir()
+    (run / "submit_errors" / "x.yaml").touch()
+    (root / "run-ab").mkdir()
+    (proc / "1").mkdir(parents=True)
+    (proc / "1" / "cmdline").write_bytes(b"python3\0/opt/submit_workflows.py\0" + bytes(run / "pending") + b"\0")
+    assert list(snapshot(root, proc, run.name)) == [("run-a", "", 0, 0, 0, 1, "", 1)]
+    assert sorted((r[0], r[5]) for r in snapshot(root, proc)) == [("run-a", 1), ("run-ab", 0)]
+    assert submitter.parse("run-a\t0\t208\t34\t0\t0\t0\t53")[0].submit_errors == 53
+
 
 
 def test_nodes_parse_and_quantities() -> None:

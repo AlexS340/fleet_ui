@@ -76,6 +76,7 @@ def install(fake, namespace: str = "swe-bench-v2-20260308") -> None:
     fake.on("kubectl", "exec", "-i", "-n", "vllm-proxy", stdout=CONFIGURATION)
     fake.on("kubectl", "-n", "vllm-proxy", "get", "configmap", stdout=NGINX_CONF)
     fake.on("kubectl", "exec", "-n", namespace, "fleet-submitter-python", "--", "sh", stdout=SUBMITTER_TEXT)
+    fake.on("kubectl", "exec", "-n", namespace, "fleet-submitter-python", "--", "python3", stdout=SUBMITTER_TEXT)
     fake.on("kubectl", "exec", "-n", namespace, "fleet-submitter-python", "--", "tail", stdout="[1/3] submitted wf-a-1\n")
     fake.on("kubectl", "get", "nodes", stdout=NODES_TEXT)
     fake.on("kubectl", "-n", namespace, "get", "pods", stdout="pod/x\npod/y\n")

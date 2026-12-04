@@ -149,6 +149,8 @@ async def get_configuration(runner: Runner, namespace: str, pod: str, base_url: 
 
 def _response_json(result: Result, operation: str) -> object:
     # В обоих потоках может оказаться конфигурация кластера или приватный лог воркера.
+    if result.returncode == -1 and re.fullmatch(r"таймаут [0-9.]+ с", result.stderr):
+        raise RuntimeError(f"{operation}: {result.stderr}")
     if not result.ok:
         raise RuntimeError(f"{operation} завершилось с ошибкой (код {result.returncode})")
     try:

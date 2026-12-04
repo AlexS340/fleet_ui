@@ -204,6 +204,7 @@ async def test_openrouter_start_to_measure_across_two_waves(router, monkeypatch,
         done = h.submitter == "done"
         return Result(argv, 0, f"{spec.run_id}\t1\t{int(not done)}\t{int(not done)}\t{2 if done else 1}\t{int(not done)}\t0")
     h.runner.handlers.insert(0, (("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "sh"), submitter))
+    h.runner.handlers.insert(0, (("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "python3"), submitter))
 
     request.addfinalizer((spec.run_dir / "proxy.release").touch)
     run = await first.start(spec, ref="master", preview=Preview(), access=access)

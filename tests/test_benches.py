@@ -136,6 +136,7 @@ class Harness:
             return Result(argv, 0, "\n".join(rows) + "\n")
 
         self.runner.on("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "sh", result=submitter)
+        self.runner.on("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "python3", result=submitter)
         self.runner.on("kubectl", "exec", "-n", NS, "fleet-submitter-python", "--", "tail", stdout="")
 
         def argo(argv: tuple[str, ...]) -> Result:

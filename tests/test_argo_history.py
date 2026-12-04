@@ -78,3 +78,21 @@ async def test_pipeline_uses_attempt_for_alert_pod_and_caches(tmp_path):
     assert await history.pipeline_error(history.find("c/n", 0, "wf-x"), {}) == "[fail] pull_task_image <secret>"
     assert len(runner.calls) == count
     store.close()
+
+
+async def test_early_workflow_deletion_blocks_ambiguous_resubmission(tmp_path):
+    store = Store(tmp_path / "db")
+    runner = FakeRunner()
+    history = ArgoHistory(store.conn, runner, dict)
+    scope = "internal/ns"
+    # The pre-upgrade cursor only observed completed workflows.
+    store.conn.execute("INSERT INTO argo_watch VALUES(?,?,?)", (scope, "15", 1))
+    assert history.checkpoint(scope) is None
+    history.save(scope, [], "20", snapshot=True)
+    obj = completed_workflow()
+    obj["status"] = {"phase": "Pending"}
+    runner.on("kubectl", stdout=json.dumps({"type": "DELETED", "object": obj}))
+    await history.collect("internal", "ns")
+    row = history.find(scope, 0, "wf-x")
+    assert row["phase"] == "Deleted" and row["results_uri"] == obj["metadata"]["annotations"]["fleet/results-s3"]
+    assert "labelSelector" not in runner.calls[-1][0][-1]

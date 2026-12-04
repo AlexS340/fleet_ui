@@ -257,3 +257,174 @@ async def test_probe_uses_exact_model_and_agent_gateway(tmp_path, http, body, er
         await resource_wait.route(h.mgr, bench, inference=True)
     argv, meta = h.runner.calls[-1]
     assert argv[-1] == "http://gateway/v1/chat/completions" and json.loads(meta["stdin"])["model"] == "model-r"
+
+
+@pytest.mark.parametrize("accepted_before_disconnect", [False, True])
+async def test_reconcile_295_manifests_with_ambiguous_creates(tmp_path, monkeypatch, accepted_before_disconnect):
+    from fleet_console.runs.retry_manifests import manifest_uri
+
+    h = Harness(tmp_path)
+    spec = h.spec(wait_resource=True)
+    base = "s3://bucket/run"
+    run = BenchRun(spec.run_id, "running", h.now.isoformat(), preview_json=json.dumps({"s3": base}))
+    h.store.create_bench(run)
+    root = tmp_path / "pod" / run.id
+    uris = [f"{base}/bench/agent/results/t{i}" for i in range(295)]
+    for i, uri in enumerate(uris):
+        folder = root / ("pending" if i < 208 else "submitted" if i < 242 else "submit_errors")
+        folder.mkdir(exist_ok=True, parents=True)
+        (folder / f"{i}.yaml").write_text(json.dumps({"metadata": {
+            "annotations": {"fleet/results-s3": uri}, "labels": {"fleet/run-name": run.id}}}))
+    (root / "agents_limit").write_text("0")
+    expected = set(uris)
+    state = {"submit_errors": 53}
+    scope = f"internal/{h.settings.namespace}"
+    now = int(h.now.timestamp())
+    h.store.conn.execute("INSERT INTO argo_watch VALUES(?,?,?)", (scope + "/lifecycle", "8", now - 60))
+    objects = [S3Object(f"bench/agent/results/t{i}/try1/COMPLETED", 0, "") for i in range(208, 242)]
+    live = []
+    revision = 10
+
+    async def s3_objects(_):
+        return objects
+
+    async def command(argv, **kwargs):
+        if argv[-1] == "errors":
+            errors = [manifest_uri(root, path) for path in (root / "submit_errors").glob("*.yaml")]
+            return Result(argv, 0, json.dumps(errors))
+        if argv[-1] == "recover":
+            data = json.loads(kwargs["stdin"])
+            assert set(data["cleared_errors"]) == set(uris[242:]) - set(data["scored"])
+            moved = recover(root, expected, set(data["scored"]), set(data["retried"]), set(data["cleared_errors"]))
+            return Result(argv, 0, json.dumps({"retried": moved}))
+        if argv == ["kubectl", "config", "current-context"]:
+            return Result(argv, 0, "internal")
+        assert "--raw" in argv and run.id in argv[-1]
+        return Result(argv, 0, json.dumps({"metadata": {"resourceVersion": str(revision)}, "items": live}))
+
+    monkeypatch.setattr(h.mgr, "s3_objects", s3_objects)
+    monkeypatch.setattr(h.runner, "run", command)
+
+    with pytest.raises(resource_wait.Wait, match="История Argo"):
+        await resource_wait.reconcile(h.mgr, spec, state, expected)
+    h.store.conn.execute("UPDATE argo_watch SET rv='10'")
+    revision = 12  # the cursor need only cover the first list after the submitter stopped
+    h.store.conn.execute("UPDATE argo_watch SET since=?", (now + 1,))
+    with pytest.raises(resource_wait.Wait):
+        await resource_wait.reconcile(h.mgr, spec, state, expected)
+    h.store.conn.execute("UPDATE argo_watch SET since=?", (now - 60,))
+    if accepted_before_disconnect:
+        live.append({"status": {"phase": "Running"}, "metadata": {"annotations": {"fleet/results-s3": uris[-1]}}})
+        with pytest.raises(resource_wait.Wait, match="workflow"):
+            await resource_wait.reconcile(h.mgr, spec, state, expected)
+        live.clear()
+        h.store.conn.execute("INSERT INTO argo_history(scope,uid,name,run,phase,finished,message,node_error,results_uri) "
+                             "VALUES(?,?,?,?,?,?,?,?,?)", (scope, "uid", "wf", run.id, "Succeeded", now, "", "", uris[-1]))
+        with pytest.raises(resource_wait.Wait, match="принятую отправку"):
+            await resource_wait.reconcile(h.mgr, spec, state, expected)
+        objects.append(S3Object("bench/agent/results/t294/try1/pipeline.log", 1, ""))
+        with pytest.raises(resource_wait.Wait, match="В S3 есть попытка"):
+            await resource_wait.reconcile(h.mgr, spec, state, expected)
+        assert len(list((root / "submit_errors").iterdir())) == 53
+        objects.append(S3Object("bench/agent/results/t294/try1/COMPLETED", 0, ""))
+    assert await resource_wait.reconcile(h.mgr, spec, state, expected) == 261 - int(accepted_before_disconnect)
+    assert len(list((root / "pending").iterdir())) == 261 - int(accepted_before_disconnect)
+    assert not list((root / "submit_errors").iterdir())
+    assert len(list((root / "submitted").iterdir())) == 34 + int(accepted_before_disconnect)
+    assert set(state["retried"]) == set(uris[242:295 - int(accepted_before_disconnect)])
+    assert "submit_fence" not in state
+
+
+@pytest.mark.parametrize(("recoverable", "next_code"), [(True, 0), (True, 1), (False, 1)])
+async def test_check_retries_only_mlsc_json_read_once(tmp_path, recoverable, next_code):
+    h = Harness(tmp_path)
+    spec = h.spec(wait_resource=True)
+    spec.write()
+    h.store.create_bench(BenchRun(spec.run_id, "running", h.now.isoformat(), stage="check", version_id=41))
+    message = "in get_version_state\njson.decoder.JSONDecodeError: Expecting value" if recoverable else "bad recipe"
+    h.runner.handlers.clear()
+    codes = iter([1, next_code])
+    h.runner.on("uv", "run", result=lambda argv: Result(argv, next(codes), message))
+    assert not await h.mgr._stage(spec.run_id, spec, "check")
+    assert await h.mgr._after(spec.run_id, spec, "check", False) == (next_code == 0)
+    assert [s.stage for s in h.mgr.stages(spec.run_id)] == ["check"] * (2 if recoverable else 1)
+    assert h.mgr.get(spec.run_id).status == ("running" if next_code == 0 else "attention")
+
+
+async def test_new_submit_errors_pause_drain_relaunch_and_finish(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    h = Harness(tmp_path)
+    spec = h.spec(wait_resource=True)
+    expected = {"task"}
+    h.store.create_bench(BenchRun(spec.run_id, "running", h.now.isoformat(), version_id=41))
+    worker, limit, errors, active, finished = True, 0, 0, 0, False
+    launches, pauses = [], []
+
+    async def sub(_):
+        return SubmitterRun(spec.run_id, limit, int(not finished and not errors), int(finished), 0, worker, None, errors)
+
+    async def snapshot(*args, **kwargs):
+        return {"version": Version(41, spec.run_id, "model", 1, 1), "sub": await sub(None),
+                "argo": SimpleNamespace(active=active, running=active, pending=0, succeeded=0, failed=0)}
+
+    async def write_limit(_, value):
+        nonlocal limit
+        limit = value
+        if not value:
+            pauses.append(True)
+
+    async def kill(*args):
+        nonlocal worker
+        assert limit == active == 0
+        worker = False
+
+    async def reconcile(manager, saved_spec, state, expected_rows):
+        nonlocal errors
+        assert expected_rows == expected and limit == active == 0 and not worker
+        assert state["submit_errors"] == errors
+        errors = 0
+        return int(not finished)
+
+    async def command(argv, **kwargs):
+        nonlocal worker
+        if argv[0] == "uv":
+            assert not worker and not limit and not errors
+            worker = True
+            launches.append(True)
+        return Result(argv, 0)
+
+    async def advance(_):
+        nonlocal active, errors, worker, finished
+        if not errors and not launches:
+            assert limit == spec.agents_per_replica
+            errors = active = 1
+        elif active:
+            assert not limit and worker and not launches
+            active = 0
+        else:
+            assert limit == spec.agents_per_replica and worker and launches
+            finished, worker = True, False
+
+    async def gateway(*args, **kwargs):
+        pass
+
+    pause_lines = iter(["kubectl create", "[12:28:18] Лимит: 0, активных: 0. Жду 10s..."])
+
+    async def tail(*args, **kwargs):
+        assert limit == 0
+        return next(pause_lines)
+
+    monkeypatch.setattr(resource_wait.submitter, "log_tail", tail)
+    monkeypatch.setattr(h.mgr, "_snapshot", snapshot)
+    monkeypatch.setattr(h.mgr, "_read_submitter", sub)
+    monkeypatch.setattr(h.mgr, "agent_limit", write_limit)
+    monkeypatch.setattr(h.mgr, "s3_base", lambda _: "s3://bucket/run")
+    monkeypatch.setattr(h.mgr, "sleep", advance)
+    monkeypatch.setattr(h.runner, "run", command)
+    monkeypatch.setattr(resource_wait, "expected_results", lambda *_: expected)
+    monkeypatch.setattr(resource_wait, "route", gateway)
+    monkeypatch.setattr(resource_wait, "kill_submitter", kill)
+    monkeypatch.setattr(resource_wait, "reconcile", reconcile)
+    await asyncio.wait_for(resource_wait.execute(h.mgr, spec), timeout=3)
+    assert finished and len(launches) == 1 and pauses and limit == 0

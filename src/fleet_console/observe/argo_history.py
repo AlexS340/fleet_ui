@@ -25,6 +25,11 @@ def clean(text: str, secrets: Iterable[str]) -> str:
     return re.sub(r"(?i)((?:password|token|api[_-]?key|secret[_-]?key)\s*[=:]\s*)[^\s,;]+", r"\1<secret>", text)[:1200]
 
 
+def lifecycle_checkpoint(conn: sqlite3.Connection, scope: str) -> sqlite3.Row | None:
+    # A legacy cursor watched only completed=true and cannot rule out an early deletion.
+    return conn.execute("SELECT rv,since FROM argo_watch WHERE scope=?", (scope + "/lifecycle",)).fetchone()
+
+
 class ArgoHistory:
     def __init__(self, conn: sqlite3.Connection, runner: Runner, secrets: Callable[[], dict[str, str]]):
         self.conn = conn
@@ -33,9 +38,10 @@ class ArgoHistory:
         self.error = ""
 
     def checkpoint(self, scope: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT rv,since FROM argo_watch WHERE scope=?", (scope,)).fetchone()
+        return lifecycle_checkpoint(self.conn, scope)
 
-    def save(self, scope: str, objects: list[dict], rv: str | None, *, snapshot: bool = False) -> None:
+    def save(self, scope: str, objects: list[dict], rv: str | None, *, snapshot: bool = False,
+             deleted: set[str] | None = None) -> None:
         now = int(time.time())
         rows = []
         secrets = self.secrets().values() if objects else ()
@@ -43,7 +49,13 @@ class ArgoHistory:
             meta, status = obj["metadata"], obj.get("status", {})
             phase = status.get("phase")
             end = parse_k8s_time(status.get("finishedAt") or "")
-            if phase not in TERMINAL or not end or end.timestamp() < now - DAY:
+            if phase in TERMINAL and end:
+                finished = int(end.timestamp())
+            elif deleted and meta["uid"] in deleted:
+                phase, finished = "Deleted", now
+            else:
+                continue
+            if finished < now - DAY:
                 continue
             nodes = (status.get("nodes") or {}).values()
             errors = sorted(
@@ -67,7 +79,7 @@ class ArgoHistory:
                     name,
                     run,
                     phase,
-                    int(end.timestamp()),
+                    finished,
                     clean(status.get("message") or "", secrets),
                     clean(errors[0]["message"], secrets) if errors else "",
                     uri,
@@ -93,7 +105,7 @@ class ArgoHistory:
                 INSERT INTO argo_watch VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET
                 rv=excluded.rv, since=CASE WHEN ? THEN excluded.since ELSE since END
             """,
-                (scope, rv, now, snapshot),
+                (scope + "/lifecycle", rv, now, snapshot),
             )
 
     async def collect(self, context: str, namespace: str) -> None:
@@ -101,11 +113,11 @@ class ArgoHistory:
         checkpoint = self.checkpoint(scope)
         rv = checkpoint["rv"] if checkpoint else ""
         url = f"/apis/argoproj.io/v1alpha1/namespaces/{quote(namespace, safe='')}/workflows"
-        params = {"labelSelector": SELECTOR}
+        params = {}
         if rv:
             params.update(watch="true", resourceVersion=rv, allowWatchBookmarks="true", timeoutSeconds="8")
         else:
-            params["limit"] = "100"
+            params.update(labelSelector=SELECTOR, limit="100")
         objects = []
         while True:
             result = await self.runner.run(
@@ -120,17 +132,20 @@ class ArgoHistory:
                 raise RuntimeError(clean(result.stderr or "Kubernetes API недоступен", self.secrets().values()))
             if rv:
                 cursor = rv
+                deleted = set()
                 for line in result.stdout.splitlines():
                     event = json.loads(line)
                     obj = event["object"]
                     if event["type"] == "ERROR":
                         if obj.get("code") == 410:
-                            self.save(scope, objects, "", snapshot=True)
+                            self.save(scope, objects, "", snapshot=True, deleted=deleted)
                         raise RuntimeError("Kubernetes прервал watch: " + str(obj.get("reason", "ошибка")))
                     cursor = obj["metadata"]["resourceVersion"]
-                    if event["type"] != "BOOKMARK":
+                    if event["type"] == "DELETED":
+                        deleted.add(obj["metadata"]["uid"])
+                    if event["type"] == "DELETED" or obj.get("status", {}).get("phase") in TERMINAL:
                         objects.append(obj)
-                self.save(scope, objects, cursor)
+                self.save(scope, objects, cursor, deleted=deleted)
                 return
             page = json.loads(result.stdout)
             token = page["metadata"].get("continue")

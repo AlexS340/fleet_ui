@@ -324,6 +324,7 @@ def make_context() -> AppContext:
     store = Store(paths.db)
     kubectl = FakeRunner()
     kubectl.on("kubectl", "exec", "-n", settings.namespace, "fleet-submitter-python", "--", "sh", result=fake_submitter(store))
+    kubectl.on("kubectl", "exec", "-n", settings.namespace, "fleet-submitter-python", "--", "python3", result=fake_submitter(store))
     def configuration(argv):
         import json
         data = json.loads(cluster_samples.CONFIGURATION)

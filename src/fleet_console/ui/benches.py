@@ -1714,6 +1714,11 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
         with dialog:
             text_dialog(f"MLSC: последний упавший воркер · {run_id}", ctx.benches.model_log(run_id, access=ctx.access), ctx.benches.secrets)
 
+    def show_submission_errors() -> None:
+        with dialog:
+            text_dialog("Спорные отправки · пути результатов S3", ctx.benches.submission_error_list(run_id, access=ctx.access),
+                        ctx.benches.secrets)
+
     def tick() -> None:
         nonlocal run, last_controls, last_tasks, load_tasks, preview
         try:
@@ -1744,6 +1749,10 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
                        else "Задачи могут идти: повторите стадию или остановите прогон.")
         resources.set_text(warning)
         c = run.counters
+        observed_sub = next((row for row in ctx.observer.current(ctx.observer.submitter) or [] if row.run_id == run_id), None)
+        error_count = observed_sub.submit_errors if observed_sub else c.get("submit_errors", 0)
+        unknown_sends.set_text(f"Спорные отправки ({error_count})")
+        unknown_sends.set_visibility(bool(error_count))
         counters.set_text(
             f"задачи: идут {c.get('running', 0)}, ждут {c.get('pending_wf', 0)} · очередь сабмиттера {c.get('queue', '—')}, отправлено {c.get('submitted', '—')} · "
             f"завершено {c.get('completed', '—')} · сабмиттер {'жив' if c.get('submitter_alive') else 'не запущен'} · "
@@ -1830,6 +1839,7 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
             if origin:
                 ui.label(f"Данные из локальной папки: {origin['source']} · загружены в S3 {origin.get('uploaded_at', '')}").classes("text-sm break-all")
         counters = ui.label().classes("text-sm")
+        unknown_sends = ui.button(on_click=show_submission_errors).props("flat dense no-caps")
         failed_workflows = ui.label().classes("text-negative text-sm")
         with ui.expansion(value=run.status == "running").classes("w-full") as parameters:
             detail_table = _facts_table([]).mark("bench-facts")

@@ -214,6 +214,11 @@ class BenchManager:
             access.run(run_id)
         return await argo.list_tasks(self.runner, self.settings.namespace, run_id)
 
+    async def submission_error_list(self, run_id: str, *, access: Access) -> str:
+        access.run(run_id)
+        uris = await resource_wait.submission_errors(self, run_id)
+        return "\n".join(uris) or "Список спорных отправок пуст"
+
     async def task_log(self, workflow: str, container: str = "main", *, run_id: str | None = None, access: Access | None = None) -> str:
         if access and (run_id is None or not any(task.name == workflow for task in await self.task_workflows(run_id, access=access))):
             raise AccessDenied()
@@ -1062,6 +1067,12 @@ class BenchManager:
 
     async def _after(self, run_id: str, spec: BenchSpec, stage: str, ok: bool, *, skip_requeue: bool = False) -> bool:
         """Переход после стадии: version_id после create_job, счётчик requeue; False — прогон остановлен сбоем."""
+        if not ok and stage == "check" and spec.wait_resource:
+            checks = [entry for entry in self.stages(run_id) if entry.stage == "check"]
+            if len(checks) == 1 and _mlsc_state_read_failed(spec.logs_dir / "check.log"):
+                self.store.event("bench_retry", run_id, "ok", "MLSC вернула нечитаемое состояние версии. Повтор проверки")
+                await self.sleep(self.settings.bench.poll_seconds)
+                ok = await self._stage(run_id, spec, stage)
         if ok and stage == "materialize" and spec.wait_resource:
             await asyncio.to_thread(resource_wait.expected_results, spec, self.s3_base(run_id))
         if ok and stage == "create_job":
@@ -1234,6 +1245,8 @@ class BenchManager:
             await obs.refresh()
         for source in sources:
             if source.error or source.data is None:
+                if spec.wait_resource and not self.get(run_id).retry_selection:
+                    raise resource_wait.Wait(f"Источник «{source.title}» не вернул свежие данные")
                 raise BenchError("Не удалось получить свежий статус прогона: " + (source.error or "нет данных"))
         argo = next((r for r in obs.runs.data or [] if r.run_name == run_id), None)
         sub = next((s for s in obs.submitter.data or [] if s.run_id == run_id), None)
@@ -1245,7 +1258,7 @@ class BenchManager:
         return {"argo": argo, "sub": sub, "version": version}
 
     async def _read_submitter(self, run_id: str) -> submitter.SubmitterRun | None:
-        rows = await submitter.list_runs(self.runner, self.settings.namespace, self.settings.cluster.submitter_pod)
+        rows = await submitter.list_runs(self.runner, self.settings.namespace, self.settings.cluster.submitter_pod, run_id)
         return next((row for row in rows if row.run_id == run_id), None)
 
     async def _launch_skip_reason(self, run_id: str, *, recovering: bool) -> str:
@@ -1315,6 +1328,7 @@ class BenchManager:
                     "queue": sub.pending if sub else None,
                     "submitted": sub.submitted if sub else None,
                     "completed": sub.completed if sub else None,
+                    "submit_errors": sub.submit_errors if sub else None,
                     "submitter_alive": bool(sub and sub.alive),
                     "replicas": live,
                     "at": _iso(self.clock()),
@@ -1330,6 +1344,10 @@ class BenchManager:
                     if sub is None:
                         self.store.finish_bench_stage(stage_id, 1)
                         self.store.update_bench(run_id, error="каталога прогона на submitter-поде нет: сабмит не состоялся")
+                        return False
+                    if sub.submit_errors:
+                        self.store.finish_bench_stage(stage_id, 1)
+                        self.store.update_bench(run_id, error=f"Исход отправки {sub.submit_errors} манифестов неизвестен. Проверьте submit_errors, Argo и S3.")
                         return False
                     if queue > 0:
                         self.store.finish_bench_stage(stage_id, 1)
@@ -1350,6 +1368,14 @@ class BenchManager:
             return
         script = f"display notification {json.dumps(text, ensure_ascii=False)} with title {json.dumps(title)}"
         await self.runner.run(["osascript", "-e", script], timeout=10)
+
+
+def _mlsc_state_read_failed(path: Path) -> bool:
+    try:
+        attempt = path.read_text(encoding="utf-8", errors="replace").rsplit("\n$ ", 1)[-1]
+    except OSError:
+        return False
+    return "in get_version_state" in attempt and "json.decoder.JSONDecodeError:" in attempt
 
 
 def _log_tail(path: Path, lines: int = 3) -> str:
