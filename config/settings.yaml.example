@@ -10,4 +10,5 @@ auth:
   mode: local
 results:
   private_s3_root: ""
+  benchboard_catalog: s3://p-rndml-gcvmfleet/benchboard
   allow_shared_bucket: false  # При включённом входе разрешить путь Fleet, если закрытый путь пуст.

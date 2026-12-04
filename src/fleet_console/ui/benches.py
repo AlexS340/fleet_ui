@@ -1636,8 +1636,8 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
         with ui.row().classes("gap-3 flex-wrap text-sm"):
             if run.status != "queued":
                 ui.link("Argo UI по прогону", argo_ui_url(ctx.settings.argo_ui_url, ctx.settings.namespace, run_id), new_tab=True)
-            if run.status == "done" and not ctx.store.request(run_id):
-                ui.link("Benchboard", ctx.settings.benchboard_url, new_tab=True)
+            if run.status == "done" and (run.published_at or not ctx.store.request(run_id)):
+                ui.link("Опубликовано в Benchboard" if run.published_at else "Benchboard", ctx.settings.benchboard_url, new_tab=True)
                 hint("Прямых ссылок на прогон у Benchboard нет: ищите в каталоге по модели и run_id.")
             if preview.s3 and run.status != "queued":
                 ui.label(f"S3: {preview.s3}").classes("opacity-70 break-all")
@@ -1666,6 +1666,13 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
             if not run.active and run.status != "done":
                 ui.button("Замер по тому, что есть", on_click=lambda: do(ctx.benches.measure(run_id, access=ctx.access))).props("flat no-caps")
             if run.status == "done":
+                if run.owner_id == ctx.access.id and not run.published_at and ctx.store.measurement(run_id):
+                    ui.button("Опубликовать в Benchboard", on_click=lambda: confirm_dialog(
+                        "Опубликовать замер в общем Benchboard?",
+                        [run_id, "Пользователи Benchboard увидят модель, агента, метрики и таблицу результатов задач.",
+                         f"Каталог: {ctx.settings.results.benchboard_catalog}"],
+                        lambda: ctx.benches.publish(run_id, access=ctx.access), refresh, button="Опубликовать",
+                    )).props("flat no-caps")
                 ui.button("Замер заново", on_click=lambda: do(ctx.benches.measure(run_id, access=ctx.access))).props("flat no-caps")
             if run.status != "queued" and (run.version_id is not None or run.session_id):
                 ui.button("Лог упавшего воркера модели", on_click=model_log).props("flat dense no-caps")
@@ -1737,7 +1744,7 @@ def _run_dialog(ctx: AppContext, run_id: str, after) -> None:
         if detail_table.rows != rows:
             detail_table.update_rows(rows)
         show_stop = run.status in ("running", "stopping") or bool(remaining)
-        control_state = (run.status, run.stage, show_stop, run.version_id, bool(c.get("waiting")), c.get("planned") == 0)
+        control_state = (run.status, run.stage, run.published_at, show_stop, run.version_id, bool(c.get("waiting")), c.get("planned") == 0)
         if last_controls is None:
             with actions:
                 controls(run, show_stop)

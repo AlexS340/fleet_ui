@@ -44,7 +44,7 @@ from fleet_console.observe.argo import TaskWorkflow
 from fleet_console.observe.s3 import S3Object, aws_env
 from fleet_console.presets import DatasetRef
 from fleet_console.runner import CommandError, Runner, StageFiles, attach, interrupt_stage
-from fleet_console.settings import Paths, Settings, scrub
+from fleet_console.settings import Paths, Settings, aws_secret_names, scrub, secrets_env
 from fleet_console.store import BenchRun, Store
 from fleet_console.store.db import LOCAL_OWNER
 from fleet_console.store.openrouter_keys import OpenRouterKeys
@@ -752,6 +752,47 @@ class BenchManager:
             self.store.release(run_id)
             await self.dispatch(ordered_only=True)
         return self.get(run_id)
+
+    async def publish(self, run_id: str, *, access: Access) -> None:
+        async with self._actions.setdefault(run_id, asyncio.Lock()):
+            run = access.run(run_id)
+            if run.owner_id != access.id:
+                raise AccessDenied()
+            measurement = self.store.measurement(run_id)
+            if run.status != "done" or not measurement:
+                raise BenchError("Для публикации нужен завершённый прогон с замером")
+            if run.published_at:
+                return
+            source = self.s3_base(run_id).rstrip("/")
+            if not source.startswith("s3://") or source.rsplit("/", 1)[-1] != run_id:
+                raise BenchError("Путь S3 в сохранённом превью не соответствует прогону")
+            catalog = self.settings.results.benchboard_catalog.rstrip("/")
+            if not re.fullmatch(r"s3://[a-z0-9.-]+/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+", catalog):
+                raise BenchError("Укажите S3-корень общего каталога Benchboard в настройках сервиса")
+            python = Path(run.worktree) / ".venv/bin/python"
+            if not run.worktree or not python.is_file():
+                raise BenchError(f"Подготовьте ревизию fleet {run.sha} для публикации")
+            env = {"AWS_ENDPOINT_URL": self.settings.s3_endpoint, "AWS_DEFAULT_REGION": self.settings.s3_region}
+            for role, profile in (("SOURCE", self.settings.s3_read_profile), ("CATALOG", self.settings.s3_write_profile)):
+                key, secret = aws_secret_names(profile)
+                values = secrets_env(self.paths, (key, secret))
+                if key not in values or secret not in values:
+                    raise BenchError(f"Не найдены ключи S3 профиля {profile}")
+                env[f"{role}_ACCESS_KEY"], env[f"{role}_SECRET_KEY"] = values[key], values[secret]
+            resolved = Path(run.dir) / "resolved.yaml"
+            cfg = yaml.safe_load(resolved.read_text()) if resolved.is_file() else {}
+            version = (cfg or {}).get("system", {}).get("measure_run", {}).get("framework_version")
+            result = await self.runner.run(
+                [str(python), "-I", str(Path(__file__).with_name("publish.py"))], cwd=Path(run.worktree),
+                stdin=json.dumps([source, catalog, version, json.loads(measurement["results_json"])]), env=env, timeout=3600,
+            )
+            if not result.ok:
+                error = scrub((result.stderr or result.stdout).strip(), [v for k, v in env.items() if k.startswith(("CATALOG_", "SOURCE_"))])
+                detail = error.splitlines()[-1] if error else f"код {result.returncode}"
+                self.store.event("bench_publish", run_id, "error", detail)
+                raise BenchError(f"Публикация не подтверждена. {detail}")
+            self.store.update_bench(run_id, published_at=_iso(self.clock()))
+            self.store.event("bench_publish", run_id, "ok", catalog)
 
     async def measure(self, run_id: str, *, access: Access | None = None) -> BenchRun:
         async with self._actions.setdefault(run_id, asyncio.Lock()):

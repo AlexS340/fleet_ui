@@ -164,6 +164,7 @@ class Results(BaseModel):
     # Права bucket настраивает оператор; Console не меняет IAM/ACL.
     private_s3_root: str = ""
     allow_shared_bucket: bool = False
+    benchboard_catalog: str = "s3://p-rndml-gcvmfleet/benchboard"
 
 
 class Settings(BaseModel):

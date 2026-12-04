@@ -753,3 +753,43 @@ async def test_oracle_requires_available_judge(h: Harness):
         await h.start(recipe="oracle", agent="oracle", inference="oracle", model_name="absent",
                       upstream=cluster_base_url(h.settings.cluster.litellm_gateway))
     assert not h.store.benches()
+
+
+async def test_publish_completed_measurement(h, monkeypatch):
+    from fleet_console.auth import Access, AccessDenied, Identity
+
+    h.submitter = "done"
+    run = await h.start()
+    owner = Access(h.store, Identity(run.owner_id))
+    other = Access(h.store, Identity("other"))
+    h.store.register_user("other", admin=True)
+    python = h.worktree / ".venv/bin/python"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.touch()
+    monkeypatch.setattr(bench_manager, "secrets_env", lambda _, names: dict.fromkeys(names, "secret-value"))
+    h.settings.results.benchboard_catalog = "s3://common/benchboard"
+    h.runner.calls.clear()
+    with pytest.raises(AccessDenied):
+        await h.mgr.publish(run.id, access=other)
+    h.store.update_bench(run.id, status="running")
+    with pytest.raises(BenchError, match="завершённый"):
+        await h.mgr.publish(run.id, access=owner)
+    h.store.update_bench(run.id, status="done")
+    assert not h.runner.calls
+    h.runner.handlers.clear()
+    h.runner.on(str(python), returncode=1, stdout="private secret-value")
+    with pytest.raises(BenchError, match="<secret>"):
+        await h.mgr.publish(run.id, access=owner)
+    assert not h.mgr.get(run.id).published_at
+    h.runner.handlers.clear()
+    h.runner.on(str(python))
+    await asyncio.gather(*(h.mgr.publish(run.id, access=owner) for _ in range(2)))
+    assert h.mgr.get(run.id).published_at and len(h.runner.calls) == 2
+    argv, kw = h.runner.calls[-1]
+    assert argv[1] == "-I" and argv[2].endswith("/publish.py")
+    assert json.loads(kw["stdin"]) == [run.preview["s3"], "s3://common/benchboard", None,
+                                       json.loads(h.store.measurement(run.id)["results_json"])]
+    assert "MLSC_TOKEN" not in kw["env"] and "secret-value" not in str(argv)
+    assert h.store.measurement(run.id) and h.mgr.get(run.id).status == "done"
+    h.store.save_measurement(run.id, run.sha, T0.isoformat(), [])
+    assert not h.mgr.get(run.id).published_at

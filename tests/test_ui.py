@@ -46,6 +46,32 @@ async def test_stopped_session_shows_live_version_and_unavailable_mlsc(user: Use
     await user.should_not_see("живых версий:")
 
 
+async def test_benchboard_publication_requires_confirmation(user: User, monkeypatch) -> None:
+    ctx = fakes.CTX
+    await user.open("/runs")
+    run_id = "published-smoke"
+    worktree = ctx.manager.worktree
+    python = worktree / ".venv/bin/python"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.touch()
+    ctx.store.create_bench(BenchRun(run_id, "done", fakes.NOW.isoformat(), worktree=str(worktree),
+                                    dir=str(ctx.paths.runs / run_id), preview_json=json.dumps({"s3": f"s3://b/m/{run_id}"})))
+    ctx.store.save_measurement(run_id, "", fakes.NOW.isoformat(), [])
+    for name in ("AWS_ACCESS_KEY_ID_gcvmfleet", "AWS_SECRET_ACCESS_KEY_gcvmfleet"):
+        monkeypatch.setenv(name, "test-credential")
+    await user.open(f"/runs/{run_id}")
+    user.find("Опубликовать в Benchboard").click()
+    await user.should_see("Опубликовать замер в общем Benchboard?")
+    user.find("Отмена").click()
+    assert not ctx.store.get_bench(run_id).published_at
+    user.find("Опубликовать в Benchboard").click()
+    confirm = user.find(kind=ui.button, content="Опубликовать")
+    confirm.elements = {max(confirm.elements, key=lambda b: b.id)}
+    confirm.click()
+    await user.should_see("Опубликовано в Benchboard")
+    assert ctx.store.get_bench(run_id).published_at
+
+
 async def test_header_and_branches(user: User) -> None:
     await user.open("/")
     await user.should_see("Fleet Console")
