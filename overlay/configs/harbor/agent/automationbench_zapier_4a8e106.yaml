@@ -1,0 +1,17 @@
+# @package _global_
+# Native Zapier Public API harness, source 4a8e1061254004d9dac807054eed33fad7d1ff14.
+# One Fleet workflow selects one original example. The key is the task's Polar session.
+harbor_job:
+  agents:
+    - name: automationbench-zapier
+      import_path: zapier_agent:AutomationBenchAgent
+      model_name: openai/${experiment.model_name}
+      kwargs:
+        api_base: ${system.polar.container_api_base}
+        task_path: __FLEET_TASK_PATH__
+        session_id: __FLEET_SESSION_ID__
+system:
+  agent_image: registry.mlrnd.ru/docker-mlrnd/automationbench-zapier-worker@sha256:ee2ddda3e9afd0d593014a278249a90d2f310a4b3edec7bc7f3b113c5701df61
+  materialize:
+    polar:
+      in_container_agents: [automationbench-zapier]

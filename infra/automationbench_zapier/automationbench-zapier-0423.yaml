@@ -1,0 +1,40 @@
+# Fleet 497aaf7897ef01408e6048445fafc868be64d2b4 · ecs3
+# AutomationBench 4a8e10612540: chat_completions, API tools, 50 model turns.
+# Adapter sends reasoning.effort=xhigh, temperature=1.0, top_p=0.95.
+defaults:
+  - system: cluster
+  - openrouter: common
+  - mode: openrouter
+  - harbor/job: default
+  - harbor/agent: automationbench_zapier_4a8e106
+  - harbor/source: composed
+  - execution: production
+  - _self_
+
+output_dir: ???
+experiment:
+  run_id: ???
+  model_name: openrouter/deepseek/deepseek-v4-pro
+  jobs: 1
+  agents_per_replica: 5
+  repeats: 1
+  workflow_prefix: h-automationbench-zapier
+  inference: openrouter
+
+execution:
+  task_limit: null
+  retry_limit: 0
+
+system:
+  submit_retry: 0
+
+harbor_dataset:
+  benchmark: local-automationbench-zapier-p-d396ddc353e3
+harbor_job:
+  n_attempts: 1
+  datasets:
+    - path: ${system.datasets_root}/local/local-automationbench-zapier-p-d396ddc353e3/tasks
+      n_tasks: ${execution.task_limit}
+
+main:
+  run: ???
