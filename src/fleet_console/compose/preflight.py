@@ -13,7 +13,7 @@ from fleet_console.compose.registry import Mapping, find_mapping
 from fleet_console.compose.spec import prefix_problem
 from fleet_console.connect.kube import KubeStatus
 from fleet_console.fleetref.profile import Profile, step_sections
-from fleet_console.models.compose import job_priority_problem
+from fleet_console.compose.policy import job_priority_problem
 from fleet_console.settings import KNOWN_ISSUES, SECRET_NAMES
 
 # Шаги fleet, без которых стадии сервиса не собрать.

@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 
 from nicegui import ui
 
-from fleet_console.models.compose import JOB_PRIORITIES_BY_QUEUE
+from fleet_console.compose.policy import JOB_PRIORITIES_BY_QUEUE
 from fleet_console.observe import ClusterObserver
 from fleet_console.settings import scrub
 

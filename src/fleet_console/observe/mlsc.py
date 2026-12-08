@@ -108,8 +108,12 @@ def replica_counts(configuration: dict, version_id: int) -> tuple[int, int]:
     versions, states = configuration.get("application_versions"), configuration.get("application_version_states")
     if not isinstance(versions, dict) or not isinstance(states, dict) or str(version_id) not in versions:
         raise RuntimeError(f"MLSC не подтвердила состояние версии {version_id}")
-    state = states.get(str(version_id), {})
-    return int(state.get("planned") or 0), int(state.get("current") or 0)
+    if str(version_id) not in states:
+        return 0, 0  # MLSC убирает из списка состояний погашенные версии.
+    state = states[str(version_id)]
+    if not isinstance(state, dict) or any(state.get(key) is None for key in ("planned", "current")):
+        raise RuntimeError(f"MLSC не подтвердила состояние версии {version_id}")
+    return int(state["planned"]), int(state["current"])
 
 
 def is_stopped(configuration: dict, version_id: int) -> bool:

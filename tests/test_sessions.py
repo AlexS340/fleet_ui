@@ -60,6 +60,10 @@ class Harness:
                 version_id = str(1234 + len(self.configuration["application_versions"]))
                 Path(_override(argv, "mlsc.version_id_file")).write_text(version_id + "\n", encoding="utf-8")
                 self.configuration["application_versions"][version_id] = {"application_name": f"fleet-console {_override(argv, 'experiment.run_id')}"}
+            if step in {"start_llm", "stop"}:
+                version_id = Path(_override(argv, "mlsc.version_id_file")).read_text().strip()
+                n = int(_override(argv, "experiment.jobs")) if step == "start_llm" else 0
+                self.configuration["application_version_states"][version_id] = {"planned": n, "current": n}
             data = {"mlsc": {"served_model_name": _override(argv, "mlsc.served_model_name"), "create_job": {"job": {"instance_type_name": "a100plus.8gpu"}}},
                     "experiment": {"jobs": int(_override(argv, "experiment.jobs")), "model_name": _override(argv, "mlsc.served_model_name")}}
             return Result(argv, 0, yaml.safe_dump(data, sort_keys=False) if step == "preflight" else f"{step} ok\n")
@@ -182,11 +186,12 @@ async def test_resume_after_restart(h: Harness) -> None:
     (Path(no_version.dir) / "version_id").unlink()
     stopping = await h.start()
     h.store.update_session(stopping.id, status="stopping")
+    h.configuration["application_version_states"][str(stopping.version_id)] = {"planned": 0, "current": 0}
     h.steps.clear()
     await h.mgr.resume()
     await asyncio.gather(*h.mgr.tasks.values())
-    assert h.mgr.get(ready.id).status == "ready" and h.steps == ["start_llm", "check"]  # без повторного create_job
-    assert all("mlsc.model_path=/models/custom" in stage.command for stage in h.store.stages(ready.id)[-2:])
+    assert h.mgr.get(ready.id).status == "ready" and h.steps == []  # сохранён результат check, GPU-команды не повторяются
+    assert "mlsc.model_path=/models/custom" in h.store.stages(ready.id)[-1].command
     assert h.mgr.get(no_version.id).status == "attention" and "create_job" in h.mgr.get(no_version.id).error
     assert h.mgr.get(stopping.id).status == "stopped"
 
@@ -305,3 +310,99 @@ async def test_control_rechecks_recorded_version_before_fleet(h: Harness) -> Non
     stopped = await h.mgr.stop(session.id)
     assert stopped.status == "stopping" and "не подтвердила" in stopped.error
     assert h.steps == prior
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_missed_stop_sent_once_after_mlsc_recovers(h: Harness, monkeypatch, restart: bool) -> None:
+    session = await h.start()
+    version = str(session.version_id)
+    get_configuration = h.mgr._configuration
+    responses = iter([TimeoutError("таймаут 60 с"), (1, 1), (0, 1), (1, 1), (0, 1), (0, 0)])
+
+    async def poll():
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        h.configuration["application_version_states"][version] = dict(zip(("planned", "current"), response))
+        return await get_configuration()
+
+    monkeypatch.setattr(h.mgr, "_configuration", poll)
+    assert (await h.mgr.stop(session.id)).status == "stopping"
+    assert h.steps.count("stop") == 0
+    if restart:
+        h.store.close()
+        h.mgr.store = h.store = Store(h.paths.db)
+        await h.mgr.resume()
+    else:
+        await h.mgr.tick()
+    for _ in range(2):
+        assert h.store.request(session.id)["state"] == "reserved"
+        await h.mgr.tick()
+    await h.mgr.tick()
+    assert h.steps.count("stop") == 1
+    assert h.mgr.get(session.id).status == "stopped"
+    assert h.store.request(session.id)["state"] == "released"
+
+
+@pytest.mark.parametrize("expired", [False, True])
+async def test_transient_mlsc_read_during_check_waits_for_exact_route(h: Harness, expired: bool) -> None:
+    _, original = h.runner.handlers[0]
+    trace = ('  File "/wt/fleet/mlsc.py", line 133, in get_version_state\n'
+             'json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)')
+    polls = iter([(1, 0), None, None, (1, 1), (1, 1)])
+    routes = iter([False, True])
+    seen = []
+
+    def config(argv):
+        state = next(polls)
+        seen.append(state)
+        if state is None:
+            return Result(argv, 0, '{"application_versions":')
+        h.configuration["application_version_states"]["1234"] = dict(zip(("planned", "current"), state))
+        return Result(argv, 0, json.dumps(h.configuration))
+
+    def fleet(argv):
+        result = original(argv)
+        if "--print-config" in argv:
+            data = yaml.safe_load(result.stdout)
+            m = data["mlsc"]
+            m["check_llm_works"] = {"_target_": "fleet.check_llm_works.CheckLLMWorks", "interval": 0.001}
+            m["create_job"]["job"]["worker_start_timeout_seconds"] = 60
+            return Result(argv, 0, yaml.safe_dump(data))
+        if _override(argv, "main.run") == "[mlsc.check_llm_works]":
+            assert json.loads(config(argv).stdout)["application_version_states"]["1234"]["current"] == 0
+            with pytest.raises(json.JSONDecodeError):
+                json.loads(config(argv).stdout)
+            if expired:
+                with h.store.conn:
+                    h.store.conn.execute("UPDATE session_stages SET started_at=? WHERE stage='check'", (T0.isoformat(),))
+            return Result(argv, 1, trace)
+        return result
+
+    def models(argv):
+        model = h.mgr.sessions()[0].model
+        return Result(argv, 0, json.dumps({"data": [{"id": model if next(routes) else model + "-other"}]}))
+
+    h.runner.handlers[0] = (("uv", "run"), fleet)
+    h.runner.handlers.insert(0, (("kubectl", "exec", "-i"), config))
+    h.runner.on("kubectl", "exec", "-n", result=models)
+    session = await h.start()
+    assert h.steps.count("create_job") == h.steps.count("start_llm") == h.steps.count("check") == 1
+    if expired:
+        assert session.status == "attention" and "Истёк срок" in session.error
+        assert seen == [(1, 0), None]
+    else:
+        assert session.status == "ready" and seen == [(1, 0), None, None, (1, 1), (1, 1)]
+        assert list(routes) == []
+
+
+async def test_stop_recovery_checks_owner_and_incomplete_counts(h: Harness) -> None:
+    session = await h.start()
+    h.store.update_session(session.id, status="stopping")
+    key = str(session.version_id)
+    h.configuration["application_versions"][key]["application_name"] = "fleet-console another-session"
+    await h.mgr.resume()
+    assert "stop" not in h.steps and h.mgr.get(session.id).status == "stopping"
+    h.configuration["application_version_states"][key] = {"planned": 0}
+    await h.mgr.tick()
+    assert h.store.request(session.id)["state"] == "reserved" and "stop" not in h.steps

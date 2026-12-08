@@ -923,3 +923,35 @@ async def test_publish_completed_measurement(h, monkeypatch):
     assert h.store.measurement(run.id) and h.mgr.get(run.id).status == "done"
     h.store.save_measurement(run.id, run.sha, T0.isoformat(), [])
     assert not h.mgr.get(run.id).published_at
+
+
+@pytest.mark.parametrize("version_appears", [False, True])
+async def test_stop_after_create_version_504_and_poll_timeout(h: Harness, monkeypatch, version_appears: bool) -> None:
+    h.fail = {"create_job"}
+    h.submitter = "missing"
+    run = await h.start()
+    log = Path(h.mgr.stages(run.id)[-1].log_path)
+    log.write_text('Traceback (most recent call last):\n  File "/wt/fleet/mlsc.py", line 290, in create_job\n'
+                   '    raise RuntimeError(f"Ошибка создания версии приложения. Выхлоп: {stdout}")\n'
+                   "RuntimeError: Ошибка создания версии приложения. Выхлоп: '<html>\n"
+                   "<head><title>504 Gateway Time-out</title></head>\n</html>'")
+    config = h.mgr._configuration
+
+    async def timeout():
+        raise TimeoutError("таймаут 60 с")
+
+    monkeypatch.setattr(h.mgr, "_configuration", timeout)
+    assert (await h.mgr.stop(run.id)).status == "stopping"
+    assert h.store.request(run.id)["state"] == "reserved"
+    monkeypatch.setattr(h.mgr, "_configuration", config)
+    name = f"owner | fleet-console {run.id}"
+    h.configuration["applications"] = [{"name": name}]
+    if version_appears:
+        h.configuration["application_versions"]["987"] = {"application_name": name}
+        h.configuration["application_version_states"]["987"] = {"planned": 1, "current": 1}
+        await h.mgr.resume()
+        assert h.mgr.get(run.id).version_id == 987 and h.store.request(run.id)["state"] == "reserved"
+        h.configuration["application_version_states"]["987"] = {"planned": 0, "current": 0}
+    await h.mgr.tick()
+    assert h.mgr.get(run.id).status == "stopped" and h.store.request(run.id)["state"] == "released"
+    assert not h.stopped and "start_llm" not in h.stages and "stop_llm" not in h.stages

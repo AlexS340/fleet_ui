@@ -28,7 +28,7 @@ from fleet_console.compose import BenchSpec, Check, Preview, SessionLink, from_r
 from fleet_console.compose.local_datasets import LocalDataset
 from fleet_console.compose import reasoning
 from fleet_console.compose.model_route import judge_availability, model_route_problem
-from fleet_console.compose.policy import check_gpu, private_root, supports_private_measure
+from fleet_console.compose.policy import check_gpu, job_priority_problem, private_root, supports_private_measure
 from fleet_console.compose.task_issues import task_issue_checks
 from fleet_console.connect import openrouter
 from fleet_console.runs import openrouter as proxy, resource_wait
@@ -37,7 +37,6 @@ from fleet_console.control.mlsc import set_planned_state
 from fleet_console.control.runs import active_workflows
 from fleet_console.fleetref.profile import DUMMY_ENV
 from fleet_console.models import SessionManager
-from fleet_console.models.compose import job_priority_problem
 from fleet_console.observe import ClusterObserver
 from fleet_console.observe import argo, mlsc, s3, submitter
 from fleet_console.observe.argo import TaskWorkflow
@@ -891,14 +890,14 @@ class BenchManager:
         try:
             version = mlsc.created_version(configuration, run.id, saved_id)
         except mlsc.NoCreatedVersion:
-            if saved_id is None and self._failed_before_version(run.id):
+            if saved_id is None and self._failed_before_version(run.id, configuration):
                 return None
             raise
         marker.write_text(str(version))
         self.store.update_bench(run.id, version_id=version)
         return version
 
-    def _failed_before_version(self, run_id: str) -> bool:
+    def _failed_before_version(self, run_id: str, configuration: dict) -> bool:
         # Лог дописывается. Несколько запусков create_job или более поздняя стадия исключают этот вывод.
         stages = [s for s in self.stages(run_id) if s.stage not in BEFORE_GPU]
         if len(stages) != 1 or stages[0].stage != "create_job":
@@ -915,8 +914,20 @@ class BenchManager:
             return False
         # У Fleet этот RuntimeError возникает до возврата create_application в create_job.
         _, _, frame = trace.rpartition('\n  File "')
-        return bool(re.match(r'[^"\n]*/fleet/mlsc\.py", line \d+, in create_application\n'
-                             r'(?:    [^\n]*\n)*RuntimeError: Ошибка создания приложения\.', frame))
+        if re.match(r'[^"\n]*/fleet/mlsc\.py", line \d+, in create_application\n'
+                    r'(?:    [^\n]*\n)*RuntimeError: Ошибка создания приложения\.', frame):
+            return True
+        version_error = re.match(r'[^"\n]*/fleet/mlsc\.py", line \d+, in create_job\n'
+                                 r'(?:    [^\n]*\n)*RuntimeError: Ошибка создания версии приложения\.', frame)
+        if not version_error or "504 Gateway Time-out" not in frame[version_error.end():]:
+            return False
+        # После 504 исход POST неизвестен. Ищем само приложение в том же свежем снимке,
+        # в котором уже проверили отсутствие версии.
+        states = configuration.get("application_version_states")
+        apps = configuration.get("applications")
+        return (isinstance(states, dict)
+                and isinstance(apps, list) and any(isinstance(app, dict) and
+                    mlsc.console_run_id(str(app.get("name") or "")) == run_id for app in apps))
 
     async def _remaining_tasks(self, run_id: str) -> list[str]:
         sub = await self._read_submitter(run_id)

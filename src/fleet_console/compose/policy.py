@@ -8,6 +8,19 @@ from urllib.parse import urlparse
 from fleet_console.settings import Settings
 
 
+JOB_PRIORITIES_BY_QUEUE = {
+    "gigacode": ("low", "medium", "high"),
+    "shared": ("shared-low", "shared-medium"),
+}
+
+
+def job_priority_problem(queue: str, priority: str) -> str:
+    allowed = JOB_PRIORITIES_BY_QUEUE.get(queue)
+    if allowed and priority and priority not in allowed:
+        return f"Очередь {queue} не принимает приоритет {priority}. Допустимые: {', '.join(allowed)}."
+    return ""
+
+
 def private_root(settings: Settings) -> str:
     root = settings.results.private_s3_root.strip().rstrip("/")
     if not root:

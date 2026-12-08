@@ -22,11 +22,12 @@ import yaml
 
 from fleet_console.fleetref.manager import ReadyRevision
 from fleet_console.fleetref.profile import DUMMY_ENV
-from fleet_console.models.compose import CONFIG_NAME, SessionSpec, job_priority_problem, make_run_id, write_config
+from fleet_console.models.compose import CONFIG_NAME, SessionSpec, make_run_id, write_config
 from fleet_console.auth import Access
 from fleet_console.compose.spec import model_route
 from fleet_console.compose.preview import from_resolved
-from fleet_console.compose.policy import check_gpu
+from fleet_console.compose.policy import check_gpu, job_priority_problem
+from fleet_console.connect.gateway import cluster_base_url, cluster_models
 from fleet_console.observe import mlsc
 from fleet_console.runner import Runner, StageFiles, attach, interrupt_stage
 from fleet_console.settings import Paths, Settings, scrub
@@ -283,34 +284,41 @@ class SessionManager:
                 self.store.update_session(session_id, error=str(exc))
                 return self.get(session_id)
             self.store.finish_stage(stage[0].id, files.read_exit())
-        session = self.get(session_id)
-        if session.version_id is None and any(s.stage == "create_job" for s in self.stages(session_id)):
-            try:
-                version_id = mlsc.created_version(await self._configuration(), session_id)
-                self.store.update_session(session_id, version_id=version_id)
-                session = self.get(session_id)
-                (Path(session.dir) / "version_id").write_text(str(version_id))
-            except Exception as exc:
-                self.store.update_session(session_id, error=str(exc))
-                return self.get(session_id)
-        if session.version_id is None:
-            self.store.update_session(session_id, status="stopped", stage="", stopped_at=_iso(self.clock()), error="")
-            self.store.event("session_stop", session_id, "ok", f"{reason}; версии MLSC не было, гасить нечего")
-            self.store.release(session_id)
-            return self.get(session_id)
-        try:
-            ok = await self._stage(session_id, await self._control_spec(session), "stop")
-            ok = ok and mlsc.is_stopped(await self._configuration(), session.version_id)
-        except Exception as exc:
-            self.store.update_session(session_id, error=str(exc))
-            return self.get(session_id)
-        if ok:
-            self.store.update_session(session_id, status="stopped", stage="", stopped_at=_iso(self.clock()), error="")
-            self.store.release(session_id)
-        else:
-            self.store.update_session(session_id, error="MLSC не подтвердила гашение модели; резерв GPU сохранён")
-        self.store.event("session_stop", session_id, "ok" if ok else "error", reason)
+        await self._continue_stop(self.get(session_id), reason, manual=True)
         return self.get(session_id)
+
+    async def _continue_stop(self, session: Session, reason: str, *, manual: bool = False) -> None:
+        stages = self.stages(session.id)
+        try:
+            if session.version_id is not None or any(s.stage == "create_job" for s in stages):
+                configuration = await self._configuration()
+                if session.version_id is None:
+                    version = mlsc.created_version(configuration, session.id)
+                    (Path(session.dir) / "version_id").write_text(str(version))
+                    self.store.update_session(session.id, version_id=version)
+                    session = self.get(session.id)
+                planned, current = mlsc.replica_counts(configuration, session.version_id)
+                last = stages[-1] if stages else None
+                stop_recorded = last is not None and last.stage == "stop"
+                if stop_recorded and last.returncode is None:
+                    files = StageFiles.for_stage(Path(session.dir) / "logs", "stop")
+                    stop_recorded = files.read_pid() is not None or files.read_exit() is not None
+                if planned and (manual or not stop_recorded):
+                    mlsc.created_version(configuration, session.id, session.version_id)
+                    spec = await self._control_spec(session, configuration)
+                    if not await self._stage(session.id, spec, "stop"):
+                        raise SessionError("mlsc.stop_llm завершился с ошибкой")
+                    planned, current = mlsc.replica_counts(await self._configuration(), session.version_id)
+                if planned or current:
+                    raise SessionError(f"версия MLSC {session.version_id} ещё активна: planned={planned}, current={current}")
+        except Exception as exc:
+            self.store.update_session(session.id, error=f"Не удалось подтвердить остановку: {exc}")
+            if manual:
+                self.store.event("session_stop", session.id, "error", reason)
+            return
+        self.store.update_session(session.id, status="stopped", stage="", stopped_at=_iso(self.clock()), error="")
+        self.store.release(session.id)
+        self.store.event("session_stop", session.id, "ok", reason)
 
     async def extend(self, session_id: str, minutes: int, *, access: Access | None = None) -> Session:
         session = access.session(session_id) if access else self.get(session_id)
@@ -319,12 +327,12 @@ class SessionManager:
         self.store.event("session_extend", session_id, "ok", f"+{minutes} мин")
         return self.get(session_id)
 
-    async def _control_spec(self, session: Session) -> SessionSpec:
+    async def _control_spec(self, session: Session, configuration: dict | None = None) -> SessionSpec:
         spec = await self.spec(session)
         if session.version_id is None or spec.read_version_id() != session.version_id:
             raise SessionError("Файл version_id расходится с журналом сессии")
         try:
-            mlsc.replica_counts(await self._configuration(), session.version_id)
+            mlsc.replica_counts(configuration if configuration is not None else await self._configuration(), session.version_id)
         except RuntimeError as exc:
             raise SessionError(str(exc)) from exc
         return spec
@@ -383,6 +391,12 @@ class SessionManager:
                         self._launch(session_id, spec, last.stage, (last.id, files))
                         return
                     self.store.finish_stage(last.id, None)
+                if session.version_id is not None and last and last.stage == "check":
+                    if spec.read_version_id() != session.version_id:
+                        raise SessionError("Файл version_id расходится с журналом сессии")
+                    files = StageFiles.for_stage(Path(session.dir) / "logs", "check")
+                    self._launch(session_id, spec, "check", (last.id, files))
+                    return
                 awaiting_version = any(stage.stage == "create_job" for stage in stages)
                 if not awaiting_version and session.version_id is None:
                     self._launch(session_id, spec, "preflight")
@@ -394,7 +408,8 @@ class SessionManager:
                 mlsc.replica_counts(configuration, version_id)
                 spec.version_id_file.write_text(str(version_id))
                 self.store.update_session(session_id, version_id=version_id)
-                self._launch(session_id, spec, "start_llm")
+                next_step = "check" if last and last.stage == "start_llm" and last.returncode == 0 else "start_llm"
+                self._launch(session_id, spec, next_step)
             except Exception as exc:
                 self.store.update_session(session_id, status="attention", stage="", error=str(exc))
 
@@ -413,23 +428,7 @@ class SessionManager:
                 if files.alive():
                     return
                 self.store.finish_stage(last.id, files.read_exit())
-            try:
-                version_id = session.version_id
-                if version_id is not None or any(stage.stage == "create_job" for stage in stages):
-                    configuration = await self._configuration()
-                    if version_id is None:
-                        version_id = mlsc.created_version(configuration, session_id)
-                        (Path(session.dir) / "version_id").write_text(str(version_id))
-                        self.store.update_session(session_id, version_id=version_id)
-                    if not mlsc.is_stopped(configuration, version_id):
-                        self.store.update_session(session_id, error=f"Остановка прервана: версия MLSC {version_id} ещё активна")
-                        return
-            except Exception as exc:
-                self.store.update_session(session_id, error=f"Не удалось сверить остановку с MLSC: {exc}")
-                return
-            self.store.update_session(session_id, status="stopped", stage="", stopped_at=_iso(self.clock()), error="")
-            self.store.release(session_id)
-            self.store.event("session_stop", session_id, "ok", "после перезапуска MLSC подтвердила остановку")
+            await self._continue_stop(session, "MLSC подтвердила запрошенную остановку")
 
     async def tick(self) -> None:
         """Таймер жизни: по истечении — уведомление, через льготный интервал — гашение."""
@@ -477,6 +476,8 @@ class SessionManager:
                 ok = code == 0 if code is not None else await (
                     self._preflight(session_id, spec) if step == "preflight" else self._stage(session_id, spec, step)
                 )
+                if step == "check" and spec.inference == "litellm":
+                    ok = await self._confirm_route(session_id, spec, ok)
                 if ok and step == "create_job":
                     version_id = spec.read_version_id()
                     if version_id is None:
@@ -495,8 +496,45 @@ class SessionManager:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — любая ошибка подъёма видна в карточке, а не в stderr сервиса
-            self.store.update_session(session_id, stage="", error=str(exc))
             self._fail(session_id, self.get(session_id).stage or "подъём", spec, str(exc))
+
+    async def _confirm_route(self, session_id: str, spec: SessionSpec, fleet_ok: bool) -> bool:
+        config = yaml.safe_load(spec.resolved.read_text())["mlsc"]
+        check = config.get("check_llm_works") or {}
+        if check.get("_target_") != "fleet.check_llm_works.CheckLLMWorks":
+            return fleet_ok
+        stage = self.stages(session_id)[-1]
+        if not fleet_ok:
+            trace = _log_tail(Path(stage.log_path), lines=80).rsplit("$ ", 1)[-1]
+            if "in get_version_state" not in trace or "json.decoder.JSONDecodeError:" not in trace:
+                return False
+        session = self.get(session_id)
+        if session.version_id is None or spec.read_version_id() != session.version_id:
+            raise SessionError("Файл version_id расходится с журналом сессии")
+        timeout = config["create_job"]["job"].get("worker_start_timeout_seconds", 1500)
+        deadline = _parse(stage.started_at) + timedelta(seconds=int(timeout))
+        c = self.settings.cluster
+        last = "маршрут модели ещё не подтверждён"
+        try:
+            async with asyncio.timeout((deadline - datetime.now(timezone.utc)).total_seconds()):
+                while datetime.now(timezone.utc) < deadline:
+                    try:
+                        _, current = mlsc.replica_counts(await self._configuration(), session.version_id)
+                        if current:
+                            models = await cluster_models(self.runner, self.settings.namespace, c.submitter_pod,
+                                                          cluster_base_url(c.litellm_gateway))
+                            if any(model.id == session.model for model in models):
+                                self.store.event("session_route", session_id, "ok", f"LiteLLM: {session.model}")
+                                return True
+                            last = f"модель {session.model} ещё не появилась в LiteLLM"
+                        else:
+                            last = f"версия {session.version_id} ожидает готовую реплику"
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        last = str(exc)
+                    await asyncio.sleep(check.get("interval", 15))
+        except TimeoutError:
+            pass
+        raise SessionError(f"Истёк срок проверки готовности: {last}")
 
     def _fail(self, session_id: str, step: str, spec: SessionSpec, detail: str = "") -> None:
         session = self.get(session_id)
